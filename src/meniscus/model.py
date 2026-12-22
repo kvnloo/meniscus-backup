@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import numbers
 import pathlib
 import warnings
 from typing import Any, Iterator
@@ -136,6 +137,41 @@ def _to_clean_csr(X: Any, check_non_int: bool = False) -> sp.csr_matrix:
         _warn_if_non_integer(X_csr.data)
     X_csr.eliminate_zeros()
     return X_csr
+
+
+def _backed_to_clean_csr(X: Any, chunk_rows: int = 32_768) -> sp.csr_matrix:
+    """Materialize a backed HDF5/Zarr matrix into a clean float32 CSR matrix in row chunks."""
+    n_rows, n_cols = int(X.shape[0]), int(X.shape[1])
+    if n_rows == 0 or n_cols == 0:
+        return sp.csr_matrix((n_rows, n_cols), dtype=np.float32)
+    chunks = [_to_clean_csr(X[s0 : min(n_rows, s0 + chunk_rows)]) for s0 in range(0, n_rows, chunk_rows)]
+    return chunks[0] if len(chunks) == 1 else sp.vstack(chunks, format="csr")
+
+
+def _extract_real_1d_obs(col: Any, n_obs: int) -> np.ndarray | None:
+    """Extract a finite 1-D float64 vector from an obs column, rejecting bool/category/non-real dtypes."""
+    raw = col if hasattr(col, "dtype") else np.asarray(col)
+    if raw.ndim != 1 or len(raw) != n_obs:
+        return None
+    dt = raw.dtype
+    if dt.name == "category":
+        return None
+    if dt.kind in ("i", "u", "f"):
+        vals = (
+            np.asarray(raw, dtype=np.float64)
+            if isinstance(dt, np.dtype)
+            else raw.to_numpy(dtype=np.float64, na_value=np.nan)
+        )
+    elif dt.kind == "O":
+        if not all(isinstance(v, numbers.Real) and not isinstance(v, (bool, np.bool_)) for v in raw):
+            return None
+        try:
+            vals = np.asarray(raw, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    else:
+        return None
+    return vals if bool(np.all(np.isfinite(vals))) else None
 
 
 def _normalize_batch_idx(batch_idx: Any, n_obs: int, return_map: bool = False):
@@ -886,14 +922,26 @@ class Meniscus:
         use_sample = (sample_key is not None) or (sample_idx is not None)
         if _is_anndata(data):
             X_in = data.layers[layer] if layer is not None else data.X
-            X_csr = _to_clean_csr(X_in)
-            Z_use = data.obsm["X_meniscus"] if Z is None else Z
+            is_backed_in = bool(getattr(data, "isbacked", False)) or _is_backed_matrix(X_in)
+            X_csr = _backed_to_clean_csr(X_in) if _is_backed_matrix(X_in) else _to_clean_csr(X_in)
+            if Z is not None:
+                Z_use = Z
+            elif "X_meniscus" in data.obsm:
+                Z_use = data.obsm["X_meniscus"]
+            elif (
+                is_backed_in
+                and getattr(self, "_fit_csr_fp_", None) is not None
+                and _csr_row_fingerprint(X_csr) == self._fit_csr_fp_
+            ):
+                Z_use = self.Z_ref_.detach().cpu().numpy()
+            else:
+                raise KeyError("X_meniscus")
             if use_sample:
                 raw_b = data.obs[sample_key].astype(str).to_numpy() if (sample_idx is None and sample_key is not None) else sample_idx
             else:
                 raw_b = data.obs[batch_key].astype(str).to_numpy() if (batch_idx is None and batch_key is not None) else batch_idx
         else:
-            X_csr = _to_clean_csr(data)
+            X_csr = _backed_to_clean_csr(data) if _is_backed_matrix(data) else _to_clean_csr(data)
             Z_use = self.Z_ref_.detach().cpu().numpy() if Z is None else Z
             raw_b = sample_idx if use_sample else batch_idx
 
@@ -935,8 +983,22 @@ class Meniscus:
 
         gene_indices = None
         if genes is not None:
-            g_arr = np.asarray(genes)
-            if np.issubdtype(g_arr.dtype, np.integer):
+            g_dt = getattr(genes, "dtype", None)
+            if g_dt is not None and g_dt.kind == "b" and not isinstance(g_dt, np.dtype):
+                if bool(genes.isna().any()):
+                    raise ValueError("Boolean genes mask must not contain missing values.")
+                g_arr = genes.to_numpy(dtype=bool)
+            else:
+                g_arr = np.asarray(genes)
+            if g_arr.ndim != 1:
+                raise ValueError(f"genes must be 1-D, got {g_arr.ndim}-D.")
+            if g_arr.dtype == np.bool_:
+                if g_arr.shape[0] != self.n_vars_full_:
+                    raise ValueError(f"Boolean genes mask length ({g_arr.shape[0]}) != n_vars ({self.n_vars_full_}).")
+                gene_indices = np.flatnonzero(g_arr).astype(np.int64)
+            elif g_arr.size == 0:
+                gene_indices = np.empty(0, dtype=np.int64)
+            elif np.issubdtype(g_arr.dtype, np.integer):
                 gene_indices = g_arr.astype(np.int64)
             else:
                 if self.var_names_ is None:
@@ -961,8 +1023,8 @@ class Meniscus:
         if Z is not None:
             return None
         if _is_anndata(data) and "meniscus_ambient_fraction" in data.obs:
-            arr = np.asarray(data.obs["meniscus_ambient_fraction"], dtype=np.float64).ravel()
-            if arr.shape[0] == X_csr.shape[0] and bool(np.all(np.isfinite(arr))):
+            arr = _extract_real_1d_obs(data.obs["meniscus_ambient_fraction"], X_csr.shape[0])
+            if arr is not None:
                 return arr
         amb_fit = getattr(self, "ambient_fraction_", None)
         fit_fp = getattr(self, "_fit_csr_fp_", None)

@@ -241,3 +241,77 @@ def test_chunked_fingerprint_exact_multichunk_backed_and_exact_weighting_exponen
     s_ex = np.maximum(np.asarray(P1_ex.T @ L_v).ravel(), 1e-12)
     K_exact = (sp.diags(L_v) @ P1_ex @ sp.diags(1.0 / s_ex) @ P1_ex.T).toarray()
     assert float(np.max(np.abs(K_got - K_exact))) < 1e-12
+
+
+def test_denoise_backed_anndata_boolean_genes_and_non_numeric_ambient_obs(tmp_path):
+    """denoise()/denoise_iter() support backed AnnData/datasets, boolean/empty genes, and non-numeric ambient obs."""
+    import warnings
+    import pandas as pd
+
+    X = _make_structured_counts(n_cells=160, n_genes=60, seed=41)
+    var = pd.DataFrame(index=[f"g{j}" for j in range(X.shape[1])])
+    adata = ad.AnnData(X=X.copy(), var=var.copy())
+    m = Meniscus(device="cpu", seed=0)
+    m.fit_transform(adata, materialize_clean=False, copy=False)
+    rho = np.linspace(0.05, 0.85, X.shape[0], dtype=np.float32)
+    adata.obs["meniscus_ambient_fraction"] = rho
+    m.ambient_fraction_ = rho
+    Y_mem = m.denoise(adata)
+
+    for name, mat in (("backed_csr.h5ad", X.copy()), ("backed_dense.h5ad", X.toarray())):
+        bk_path = tmp_path / name
+        ad.AnnData(X=mat, var=var.copy()).write_h5ad(bk_path)
+        abk = ad.read_h5ad(bk_path, backed="r")
+        try:
+            m_bk = Meniscus(device="cpu", seed=0)
+            res_bk = m_bk.fit_transform(abk, materialize_clean=False)
+            m_bk.ambient_fraction_ = rho
+            Y_bk = m_bk.denoise(abk)
+            Y_bk_cells = np.vstack([blk for _, _, blk in m_bk.denoise_iter(abk, axis="cells", chunk_rows=64)])
+            Y_bk_raw = m_bk.denoise(abk.X)
+            Y_bk_z = m_bk.denoise(abk, Z=res_bk["Z"])
+            assert float(np.max(np.abs(Y_bk - Y_mem))) < 1e-4
+            assert float(np.max(np.abs(Y_bk - Y_bk_cells))) < 1e-5
+            assert float(np.max(np.abs(Y_bk - Y_bk_raw))) < 1e-5
+            assert Y_bk_z.shape == X.shape and float(np.max(np.abs(Y_bk_z - Y_bk))) > 1e-4
+        finally:
+            abk.file.close()
+
+    sub_path = tmp_path / "backed_sub.h5ad"
+    ad.AnnData(X=X[:80].copy(), var=var.copy()).write_h5ad(sub_path)
+    abk_sub = ad.read_h5ad(sub_path, backed="r")
+    try:
+        with pytest.raises(KeyError, match="X_meniscus"):
+            m.denoise(abk_sub)
+        assert m.denoise(abk_sub, Z=adata.obsm["X_meniscus"][:80]).shape == (80, X.shape[1])
+    finally:
+        abk_sub.file.close()
+
+    mask = np.zeros(X.shape[1], dtype=bool)
+    mask[[2, 7, 19]] = True
+    Y_idx = m.denoise(adata, genes=[2, 7, 19])
+    for gspec in (mask, pd.Series(mask, index=var.index), pd.array(mask, dtype="boolean")):
+        assert float(np.max(np.abs(m.denoise(adata, genes=gspec) - Y_idx))) < 1e-6
+    with pytest.raises(ValueError, match="Boolean genes mask length"):
+        m.denoise(adata, genes=np.array([True, False]))
+    with pytest.raises(ValueError, match="1-D"):
+        m.denoise(adata, genes=np.array([[0, 1]]))
+    m_raw = Meniscus(device="cpu", seed=0)
+    m_raw.fit_transform(X, materialize_clean=False)
+    assert m_raw.denoise(X, genes=[]).shape == (X.shape[0], 0)
+    assert m_raw.denoise(X, genes=mask).shape == (X.shape[0], 3)
+
+    complex_warn = getattr(getattr(np, "exceptions", np), "ComplexWarning", Warning)
+    for bad_col in (
+        pd.array(["bad"] * X.shape[0], dtype="string"),
+        pd.Categorical([0.1, 0.5] * (X.shape[0] // 2)),
+        np.array([True, False] * (X.shape[0] // 2), dtype=bool),
+        pd.Series([0.1] * (X.shape[0] - 1) + [0.5 + 1j], dtype=object),
+    ):
+        ad_bad = adata.copy()
+        ad_bad.obs["meniscus_ambient_fraction"] = bad_col
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            Y_fb = m.denoise(ad_bad)
+        assert not any(issubclass(w.category, complex_warn) for w in caught)
+        assert float(np.max(np.abs(Y_fb - Y_mem))) < 1e-5
