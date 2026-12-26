@@ -13,7 +13,7 @@ from meniscus._matrix import RowBlockMatrix
 
 
 def test_version_v090():
-    assert meniscus.__version__ == "0.9.0"
+    assert tuple(int(x) for x in meniscus.__version__.split(".")[:2]) >= (0, 9)
 
 
 def test_v090_equal_depth_and_normalize_total_nulls_zero_false_removal():

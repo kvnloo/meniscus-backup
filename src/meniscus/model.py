@@ -473,6 +473,44 @@ class Meniscus:
             If False on very large out-of-core runs, skips assembling full host CSR X_clean while
             still computing all latent, doublet, ambient_fraction, and dispersion outputs.
         """
+        _use_cuda_det = torch.cuda.is_available() and (self.device.type == "cuda")
+        if _use_cuda_det:
+            _prev_det = torch.are_deterministic_algorithms_enabled()
+            _prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+            _prev_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.use_deterministic_algorithms(True, warn_only=True)
+        try:
+            return self._fit_transform_impl(
+                data,
+                batch_key=batch_key,
+                sample_key=sample_key,
+                batch_idx=batch_idx,
+                sample_idx=sample_idx,
+                layer=layer,
+                empty_profile=empty_profile,
+                empty_adata=empty_adata,
+                copy=copy,
+                materialize_clean=materialize_clean,
+            )
+        finally:
+            if _use_cuda_det:
+                torch.use_deterministic_algorithms(_prev_det, warn_only=_prev_warn)
+                torch.backends.cuda.matmul.allow_tf32 = _prev_tf32
+
+    def _fit_transform_impl(
+        self,
+        data: Any,
+        batch_key: str | None = None,
+        sample_key: str | None = None,
+        batch_idx: Any | None = None,
+        sample_idx: Any | None = None,
+        layer: str | None = None,
+        empty_profile: np.ndarray | None = None,
+        empty_adata: Any | None = None,
+        copy: bool = False,
+        materialize_clean: bool = True,
+    ) -> Any:
         is_ad = _is_anndata(data)
         is_backed = False
         if is_ad:

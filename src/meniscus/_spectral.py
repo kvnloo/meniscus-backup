@@ -1104,6 +1104,33 @@ def _sample_exact_nb_null_edges(
     return s0_norm_max, s1_norm_max
 
 
+def _operator_cache(mat: RowBlockMatrix, weighted):
+    """Retain CSR and CSRᵀ by shard if both fit in one sort's workspace.
+
+    Each pair uses two copies of a float64 value and an int32 index per
+    nonzero plus both indptr vectors. We budget six int64 temporaries per
+    nonzero of the largest configured shard (the streamed column sort).
+    Unknown-size backed inputs and larger operators remain streamed.
+    """
+    n = mat.total_nnz
+    d = mat.device
+    if n < 0 or d.type != "cuda":
+        return None
+    need = 24 * n + 4 * (mat.n_obs + len(mat._blocks) * (mat.n_vars + 2))
+    scratch = 48 * mat.max_block_nnz
+    if need > scratch or need + scratch > torch.cuda.mem_get_info(d)[0] + torch.cuda.memory_reserved(d) - torch.cuda.memory_allocated(d):
+        return None
+    pairs = []
+    for start, stop, row, col, val in mat.iter_blocks():
+        if row.numel() == 0:
+            pairs.append((start, stop, None, None))
+            continue
+        data = weighted(row.long() + start, col.long(), val).double()
+        fwd, rev = _build_int32_csr_pair(row, col, data, stop - start, mat.n_vars, assume_row_sorted=True)
+        pairs.append((start, stop, fwd, rev))
+    return pairs
+
+
 def anscombe_nb_svd(
     mat: RowBlockMatrix,
     phi_cell: torch.Tensor,
@@ -1137,10 +1164,30 @@ def anscombe_nb_svd(
     U_Lf = U_L.float()
     inv_th = 1.0 / max(float(th_med), 1.0)
 
+    K_max = min(128, max(2, min(N, G) - 2))
+    tau_null = 0.0
+    s0_edge = s1_edge = None
+    if K_fixed is None and compute_null:
+        edges = _sample_exact_nb_null_edges(L_safe, p_glob, theta_use, wiener_data, th_med, N, G, n_draws=3, seed=seed)
+        if edges is not None:
+            s0_norm, s1_norm = edges
+            c_max_d = max(float(wiener_data.max().item()), 1e-6)
+            e_data = max(float((wiener_data ** 2).sum().item()), 1e-12)
+            scale_d = c_max_d * math.sqrt(float(N)) + math.sqrt(e_data)
+            scale_r1 = c_max_d * math.sqrt(float(N))
+            s0_edge = max(s0_norm * scale_r1, s1_norm * scale_d)
+            s1_edge = s1_norm * scale_d
+            tau_null = s1_edge
+
     # Build matvec operators: fast cached single-shard CSR pair when nnz <= max_block_nnz,
     # otherwise constant-VRAM row-block streamed forward CSR + per-shard cuSPARSE D_blk_T.
     single_shard = (len(mat._blocks) == 1) and (dy_nz_single is not None)
     D_csr = D_csr_T = None
+    def _weighted(row, col, val):
+        return _asinh_pearson_delta(val / phi_cell[row], L_safe[row] * p_glob[col], inv_th) * w_g[col]
+
+    use_fused_krylov = (N > G) and (G >= 4)
+    cached = None if (single_shard or use_fused_krylov) else _operator_cache(mat, _weighted)
     if single_shard:
         r0, r1, rl, cl, _ = next(mat.iter_blocks())
         D_csr, D_csr_T = _build_int32_csr_pair(rl, cl, (dy_nz_single * w_g[cl.long()]).double(), N, G, assume_row_sorted=True)
@@ -1153,6 +1200,26 @@ def anscombe_nb_svd(
         def mvt(U: torch.Tensor) -> torch.Tensor:
             Ud = U.double()
             return (torch.matmul(D_csr_T, Ud) - V_b_w @ (U_L.T @ Ud) - cm_w64[:, None] * Ud.sum(dim=0, keepdim=True)).float()
+    elif cached is not None:
+        def mv(V: torch.Tensor) -> torch.Tensor:
+            Vd = V.double()
+            out = torch.empty((N, V.shape[1]), dtype=torch.float32, device=device)
+            v_low = V_b_w.T @ Vd
+            shift = (cm_w64 @ Vd)[None, :]
+            for r0, r1, fwd, _ in cached:
+                blk = -(U_L[r0:r1] @ v_low) - shift
+                if fwd is not None:
+                    blk = torch.matmul(fwd, Vd) + blk
+                out[r0:r1] = blk.float()
+            return out
+
+        def mvt(U: torch.Tensor) -> torch.Tensor:
+            Ud = U.double()
+            out = -(V_b_w @ (U_L.T @ Ud)) - cm_w64[:, None] * Ud.sum(dim=0, keepdim=True)
+            for r0, r1, _, rev in cached:
+                if rev is not None:
+                    out += torch.matmul(rev, Ud[r0:r1])
+            return out.float()
     else:
         def mv(V: torch.Tensor) -> torch.Tensor:
             Vd = V.double()
@@ -1197,21 +1264,6 @@ def anscombe_nb_svd(
                 del D_blk_T, col_ord, col_s, row_bc, val_bc, vals_w
             return out.float()
 
-    K_max = min(128, max(2, min(N, G) - 2))
-    tau_null = 0.0
-    s0_edge = s1_edge = None
-    if K_fixed is None and compute_null:
-        edges = _sample_exact_nb_null_edges(L_safe, p_glob, theta_use, wiener_data, th_med, N, G, n_draws=3, seed=seed)
-        if edges is not None:
-            s0_norm, s1_norm = edges
-            c_max_d = max(float(wiener_data.max().item()), 1e-6)
-            e_data = max(float((wiener_data ** 2).sum().item()), 1e-12)
-            scale_d = c_max_d * math.sqrt(float(N)) + math.sqrt(e_data)
-            scale_r1 = c_max_d * math.sqrt(float(N))
-            s0_edge = max(s0_norm * scale_r1, s1_norm * scale_d)
-            s1_edge = s1_norm * scale_d
-            tau_null = s1_edge
-
     if K_fixed is not None:
         k_schedule = [min(K_fixed, K_max)]
     else:
@@ -1221,7 +1273,6 @@ def anscombe_nb_svd(
 
     U_full = S_vals = V_full = None
     K_raw = k_schedule[0]
-    use_fused_krylov = (N > G) and (G >= 4)
     if use_fused_krylov:
         def ata(V: torch.Tensor) -> torch.Tensor:
             if single_shard and D_csr is not None and D_csr_T is not None:
@@ -1322,6 +1373,11 @@ def anscombe_nb_svd(
         Z = U_k * S_k[None, :]
     if D_csr is not None:
         del D_csr, D_csr_T
+    if cached is not None:
+        cached.clear()
+        del cached
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     return {
         "Z": Z,
@@ -1428,6 +1484,10 @@ def depth_norm_rate_svd(
             warnings.filterwarnings("ignore", category=UserWarning)
             return torch.sparse_csr_tensor(ccol, row_s, val_s, size=(G, nb_b), device=device)
 
+    def _weighted(row, col, val):
+        return torch.log1p((val / phi_cell[row] * sc_i[row]).clamp(min=0.0)) * w_e[col]
+
+    cached = None if len(mat._blocks) == 1 else _operator_cache(mat, _weighted)
     cached_single = None
     if len(mat._blocks) == 1:
         r0, r1, rl, cl, vl = next(mat.iter_blocks())
@@ -1443,6 +1503,10 @@ def depth_norm_rate_svd(
         if cached_single is not None:
             return (torch.matmul(cached_single[0], Vd) - shift_g).float()
         out_m = torch.empty((N, Vd.shape[1]), dtype=torch.float64, device=device)
+        if cached is not None:
+            for r0, r1, fwd, _ in cached:
+                out_m[r0:r1] = -shift_g if fwd is None else torch.matmul(fwd, Vd) - shift_g
+            return out_m.float()
         for r0, r1, rl, cl, vl in mat.iter_blocks():
             if rl.numel() == 0:
                 out_m[r0:r1] = -shift_g
@@ -1457,6 +1521,11 @@ def depth_norm_rate_svd(
         out_t = -(cm_ew64[:, None] * Ud.sum(dim=0, keepdim=True))
         if cached_single is not None:
             return (out_t + torch.matmul(cached_single[1], Ud)).float()
+        if cached is not None:
+            for r0, r1, _, rev in cached:
+                if rev is not None:
+                    out_t = out_t + torch.matmul(rev, Ud[r0:r1])
+            return out_t.float()
         for r0, r1, rl, cl, vl in mat.iter_blocks():
             if rl.numel() == 0:
                 continue
@@ -1478,6 +1547,11 @@ def depth_norm_rate_svd(
     S_k = torch.linalg.norm(Z_k.double(), dim=0).clamp(min=1e-12).float()
     U_k = Z_k / S_k[None, :]
     del cached_single
+    if cached is not None:
+        cached.clear()
+        del cached
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
     return {
         "Z": Z_k,
         "U": U_k,
@@ -1487,6 +1561,22 @@ def depth_norm_rate_svd(
         "w_g": w_e,
         "emb_mode": "rate_log1p",
     }
+
+
+def _det_coo_matmul_f64(rl: torch.Tensor, cl: torch.Tensor, vals64: torch.Tensor, n_rows: int, Vd: torch.Tensor) -> torch.Tensor:
+    """Bit-for-bit deterministic COO-by-dense float64 projection using exact integer _added."""
+    from ._ambient import _added
+    K = int(Vd.shape[1])
+    out = torch.zeros((n_rows, K), dtype=torch.float64, device=Vd.device)
+    nnz = int(rl.numel())
+    if nnz == 0 or K == 0:
+        return out
+    chunk = max(65536, min(524288, 16_000_000 // max(K, 1)))
+    for a in range(0, nnz, chunk):
+        b = min(nnz, a + chunk)
+        prod = vals64[a:b, None] * Vd[cl[a:b]]
+        out += _added((n_rows, K), rl[a:b].long(), prod, dim=0)
+    return out
 
 
 def project_anscombe_nb_frozen(
@@ -1583,12 +1673,7 @@ def project_anscombe_nb_frozen(
                 else:
                     vq = val_eff_q
                 ts64 = (torch.log1p((vq * sc_q[rl]).clamp(min=0.0)) * w_g[cl]).double()
-                crow = torch.zeros(N_use + 1, dtype=torch.int32, device=device)
-                crow[1:] = torch.cumsum(torch.bincount(rl, minlength=N_use).to(torch.int32), dim=0, dtype=torch.int32)
-                with warnings.catch_warnings():
-                    warnings.filterwarnings("ignore", category=UserWarning)
-                    S_q = torch.sparse_csr_tensor(crow, cl.to(torch.int32), ts64, size=(N_use, G_v), device=device)
-                Z_q = torch.matmul(S_q, Vd).float()
+                Z_q = _det_coo_matmul_f64(rl, cl, ts64, N_use, Vd).float()
         Z_q = Z_q - (cm_w.double() @ V.double()).float()[None, :]
         return Z_q, L_qs
 
@@ -1651,8 +1736,8 @@ def project_anscombe_nb_frozen(
         inv_th = 1.0 / th_med
         N_use = N_q
 
-        L_q = torch.zeros(N_q, dtype=torch.float64, device=device)
-        _chunked_scatter_add_1d(L_q, row_q, val_eff_q.double())
+        from ._ambient import _added as _det_added
+        L_q = _det_added((N_q,), row_q.long(), val_eff_q.double())
         L_qs = L_q.clamp(min=1.0).float()
 
         Vd = V.double()
@@ -1674,12 +1759,7 @@ def project_anscombe_nb_frozen(
             else:
                 vq = val_eff_q
             ts64 = (_asinh_pearson_delta(vq, L_qs[rl] * p_glob[cl], inv_th) * w_g[cl]).double()
-            crow = torch.zeros(N_q + 1, dtype=torch.int32, device=device)
-            crow[1:] = torch.cumsum(torch.bincount(rl, minlength=N_q).to(torch.int32), dim=0, dtype=torch.int32)
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", category=UserWarning)
-                S_q = torch.sparse_csr_tensor(crow, cl.to(torch.int32), ts64, size=(N_q, G_v), device=device)
-            Z_q = torch.matmul(S_q, Vd).float()
+            Z_q = _det_coo_matmul_f64(rl, cl, ts64, N_q, Vd).float()
 
     alpha = math.sqrt(th_med) / _ASINH_SCALE
     U_Lq, V_b = _eval_zero_offset_factors(L_qs, p_glob * inv_th, _ASINH_SCALE, alpha)

@@ -94,6 +94,24 @@ def _pieces(first: float, count: int, width: float, device: torch.device) -> Ten
     return torch.as_tensor(k / k.sum(1, keepdims=True), dtype=torch.float32, device=device)
 
 
+def _blur(size: int, kernel: Tensor, replicate: bool = False) -> Tensor:
+    """Matrix B such that x @ B applies a centred symmetric filter to x.
+
+    Columns are the output positions. For constant extension all probability
+    beyond either end belongs to the endpoint, not to a ghost grid point.
+    """
+    half = kernel.numel() // 2
+    pos = torch.arange(size, device=kernel.device)
+    shift = pos[:, None] - pos[None, :]
+    b = torch.where(shift.abs() <= half, kernel[(shift + half).clamp(0, 2 * half)], 0.)
+    if replicate and half > 0:
+        d = torch.arange(-half, half + 1, device=kernel.device)
+        j_plus_d = pos[None, :] + d[:, None]
+        b[0] = b[0] + (kernel[:, None] * (j_plus_d < 0).to(kernel.dtype)).sum(0)
+        b[-1] = b[-1] + (kernel[:, None] * (j_plus_d >= size).to(kernel.dtype)).sum(0)
+    return b
+
+
 def _likelihood(y: Tensor, step: Tensor, mean: Tensor, size: float | Tensor) -> Tensor:
     """P(y | mean) for a sum of counts whose mean is only claimed up to a relative error of 1 / sqrt(size), relative to the highest value it could have if the mean were claimed as far as EXACT.  Exact enough in single precision.  ``step``: log(mean / y), read where y > 0 only."""
     a = y / (size + y)
@@ -310,10 +328,10 @@ def _soup_profile(n: Tensor, squares: Tensor, bulk: Tensor) -> tuple[Tensor, lis
     ll = (n / burst)[:, None] * log_mean - torch.exp(log_mean)
     like = torch.exp(ll - ll.max(1, keepdim=True).values)
     law = torch.full((len(grid),), 1.0 / len(grid), dtype=F64, device=dev)
-    smooth = _bell(torch.arange(-6, 7, device=dev, dtype=F64) * STEP, 0.2)[None, None]
+    smooth = _blur(len(grid), _bell(torch.arange(-6, 7, device=dev, dtype=F64) * STEP, 0.2))
     for _ in range(300):
         r = like * law
-        h = torch.nn.functional.conv1d((r / r.sum(1, keepdim=True)).sum(0)[None, None], smooth, padding=6)[0, 0] + 1e-3
+        h = (r / r.sum(1, keepdim=True)).sum(0) @ smooth + 1e-3
         change, law = (h / h.sum() - law).abs().sum(), h / h.sum()
         if change < 1e-6:
             break
@@ -436,6 +454,7 @@ class _Levels:
         self.eta = torch.as_tensor(ETA, dtype=torch.float32, device=device)
         self.x = (self.first + STEP * torch.arange(self.J, dtype=F64, device=device)).float()
         self.pieces = torch.stack([_pieces(self.first, self.J, width, device) for width in (SMOOTH, SMOOTH, STRANGE)])          # by kind
+        self._kernels = {}
         self._size, self._zero = 360, int(round(-RATIO[0] / STEP))             # of the convolutions: at least len(ETA) + len(RATIO)
 
     def spectrum(self, ratio: Tensor) -> Tensor:
@@ -464,15 +483,20 @@ class _Levels:
             out.append(torch.cat([fits[:, self._size - self._zero:], fits[:, :self.E - self._zero]], 1))
         return torch.stack(out)
 
+    def _filter(self, stray: float, dtype: torch.dtype) -> Tensor:
+        key = (stray, dtype)
+        if key not in self._kernels:
+            half = int(3 * stray / STEP)
+            if half < 1:
+                self._kernels[key] = torch.eye(self.E, dtype=dtype, device=self.device)
+            else:
+                kernel = _bell(torch.arange(-half, half + 1, dtype=dtype, device=self.device) * STEP, stray)
+                self._kernels[key] = _blur(self.E, kernel, replicate=True)
+        return self._kernels[key]
+
     def _from(self, table: Tensor, where: Tensor, stray: float) -> Tensor:
-        """Sum of tables [B, G, J] over all rates above each of the positions ``where`` [B, G, E], which stray from type to type."""
-        above = _read(_upper(table), where)
-        half = int(3 * stray / STEP)
-        if half < 1:
-            return above
-        kernel = _bell(torch.arange(-half, half + 1, dtype=table.dtype, device=self.device) * STEP, stray)
-        wide = torch.nn.functional.pad(above.reshape(-1, 1, self.E), (half, half), mode="replicate")
-        return torch.nn.functional.conv1d(wide, kernel[None, None]).reshape(above.shape)
+        """Unnormalised upper-tail likelihood on the level grid, averaged over type-level scatter."""
+        return _read(_upper(table), where) @ self._filter(stray, table.dtype)
 
     def rates(self, count: Tensor, n: Tensor, reference: Tensor) -> tuple[Tensor, ...]:
         """Likelihood of every rate [B, G, J] given the counts [B, G] of ``n`` droplets [B], and what ``tables`` needs besides."""

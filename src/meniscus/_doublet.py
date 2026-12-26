@@ -2,12 +2,13 @@
 empirical-Bayes co-expression mutual exclusivity, and zero-interior mixture-proportion calibration."""
 from __future__ import annotations
 
+import hashlib
 import math
 import numpy as np
 import torch
 
 from ._alignment import fast_kmeans_anchors
-from ._ambient import _merge_from_counts_matrix
+from ._ambient import _added, _merge_from_counts_matrix
 from ._matrix import RowBlockMatrix, safe_multinomial
 from ._spectral import project_anscombe_nb_frozen, _build_int32_csr_forward
 
@@ -272,8 +273,7 @@ def _build_synthetic_doublet_coo_from_sample(
         del keys, ord_k, vc
         uniq_keys, inv = torch.unique_consecutive(keys_s, return_inverse=True)
         del keys_s
-        v_sum = torch.zeros(uniq_keys.numel(), dtype=torch.float64, device=device)
-        v_sum.scatter_add_(0, inv, v_ord.double())
+        v_sum = _added((uniq_keys.numel(),), inv, v_ord.double())
         del inv, v_ord
         r_parts.append((uniq_keys // int(G)).to(torch.int32) + s0)
         c_parts.append((uniq_keys % int(G)).to(torch.int32))
@@ -300,8 +300,7 @@ def _binomial_thin_to_targets(
     device = v_syn.device
     if r_syn.numel() == 0:
         return r_syn, c_syn, v_syn
-    L_syn = torch.zeros(n_syn, dtype=torch.float64, device=device)
-    L_syn.scatter_add_(0, r_syn.long(), v_syn.double())
+    L_syn = _added((n_syn,), r_syn.long(), v_syn.double())
     p_thin = (L_tgt.double() / L_syn.clamp(min=1.0)).clamp(0.0, 1.0).float()
     pe = p_thin[r_syn.long()]
     v_int = torch.floor(v_syn)
@@ -350,7 +349,7 @@ def _orth_unit_sphere(Z: torch.Tensor, L: torch.Tensor) -> torch.Tensor:
     return Zo / Zo.norm(dim=1, keepdim=True).clamp(min=1e-6)
 
 
-_PASS2_MC_REPS = 4
+_PASS2_MC_REPS = 8
 
 
 def _knn_log_density_ratio(
@@ -447,7 +446,7 @@ def _fit_coexpr_exclusivity_stream(
         if not det.any():
             continue
         rlg = rl[det].long() + (r0 - sample_start)
-        cnt_g.scatter_add_(0, cl[det].long(), w_cell[rlg].double())
+        cnt_g += _added((G,), cl[det].long(), w_cell[rlg].double())
 
     pg = (cnt_g / w_tot).float()
     sc_g = pg * (1.0 - pg) * (pg >= 0.01).float() * (pg <= 0.90).float()
@@ -457,7 +456,7 @@ def _fit_coexpr_exclusivity_stream(
     if n_avail < 10:
         return None
     H = min(max_genes, n_avail)
-    sel = torch.topk(sc_g, k=H).indices
+    sel = torch.argsort(sc_g.double(), descending=True, stable=True)[:H]
     g_map = torch.full((G,), -1, dtype=torch.long, device=device)
     g_map[sel] = torch.arange(H, dtype=torch.long, device=device)
 
@@ -617,7 +616,7 @@ def _fit_core_lineages(
         has_nz = True
         r_loc = rl.long() + (r0 - sample_start)
         vw = (vl.double() / float(phi_val)) * w_core[r_loc].double()
-        Y_st.view(-1).scatter_add_(0, st[r_loc] * G + cl.long(), vw)
+        Y_st += _added((M_st * G,), st[r_loc] * G + cl.long(), vw).view(M_st, G)
     if not has_nz:
         return None
 
@@ -631,7 +630,7 @@ def _fit_core_lineages(
             continue
         r_loc = rl.long() + (r0 - sample_start)
         vw = (vl.double() / float(phi_val)) * w_core[r_loc].double()
-        Y_mg.view(-1).scatter_add_(0, lin[r_loc] * G + cl.long(), vw)
+        Y_mg += _added((M_lin * G,), lin[r_loc] * G + cl.long(), vw).view(M_lin, G)
 
     # Prune doublet-bridge clusters matching a 50/50 mixture of two larger clusters
     # under the exact same unequal-depth harmonic JSD null used by _merge_from_counts_matrix.
@@ -709,40 +708,54 @@ def _score_llr_block(
     top_k: int,
     device: torch.device,
 ) -> torch.Tensor:
-    """Exact profile-alpha 2-lineage Poisson mixture LLR over top-k coarse 50/50 candidate pairs."""
-    Xt = _build_int32_csr_forward(rc.to(torch.int32), cc.to(torch.int32), vc.double(), n_c, G)
-    b1 = torch.matmul(Xt, logP1.double().T).max(dim=1).values.float()
+    """Exact profile-alpha 2-lineage Poisson mixture LLR over top-k coarse 50/50 candidate pairs (chunked & deterministic)."""
+    if rc.numel() > 1 and not bool((rc[1:] >= rc[:-1]).all().item()):
+        order = torch.argsort(rc, stable=True)
+        rc, cc, vc = rc[order], cc[order], vc[order]
+    out = torch.empty(n_c, dtype=torch.float32, device=device)
+    cnts = torch.bincount(rc.long(), minlength=n_c)
+    starts = torch.zeros(n_c + 1, dtype=torch.long, device=device)
+    starts[1:] = torch.cumsum(cnts, dim=0)
     n_pairs = int(logP2.shape[0])
     tk = min(top_k, n_pairs)
-    top_v = torch.full((n_c, tk), -1e30, dtype=torch.float64, device=device)
-    top_i = torch.zeros((n_c, tk), dtype=torch.long, device=device)
-    for s0 in range(0, n_pairs, 64):
-        s1 = min(n_pairs, s0 + 64)
-        mm = torch.matmul(Xt, logP2[s0:s1].double().T)
-        vv, vi = torch.topk(mm, k=min(tk, int(mm.shape[1])), dim=1)
-        top_v, sel = torch.topk(torch.cat([top_v, vv], dim=1), k=tk, dim=1)
-        top_i = torch.gather(torch.cat([top_i, vi + s0], dim=1), 1, sel)
-
-    best_v = top_v[:, 0].double()
-    vcd = vc.double()
-    for ki in range(tk):
-        ci = top_i[:, ki]
-        p1_nz = P_mg[pair_i_t[ci][rc], cc].double()
-        p2_nz = P_mg[pair_j_t[ci][rc], cc].double()
-        dp_nz = p2_nz - p1_nz
-        alpha = torch.full((n_c,), 0.5, dtype=torch.float64, device=device)
-        for _ in range(4):
-            pmix = (p1_nz + alpha[rc] * dp_nz).clamp(min=1e-9)
-            ratio = dp_nz / pmix
-            grad = torch.zeros(n_c, dtype=torch.float64, device=device)
-            hess = torch.zeros(n_c, dtype=torch.float64, device=device)
-            grad.scatter_add_(0, rc, vcd * ratio)
-            hess.scatter_add_(0, rc, vcd * ratio * ratio)
-            alpha = (alpha + (grad / hess.clamp(min=1e-6)).clamp(-0.3, 0.3)).clamp(0.05, 0.95)
-        ll2_prof = torch.zeros(n_c, dtype=torch.float64, device=device)
-        ll2_prof.scatter_add_(0, rc, vcd * torch.log((p1_nz + alpha[rc] * dp_nz).clamp(min=1e-9)))
-        best_v = torch.maximum(best_v, ll2_prof)
-    return (best_v.float() - b1).clamp(min=0.0)
+    for b0 in range(0, n_c, 4096):
+        b1_idx = min(n_c, b0 + 4096)
+        p0, p1 = int(starts[b0].item()), int(starts[b1_idx].item())
+        nc_s = b1_idx - b0
+        if p1 <= p0:
+            out[b0:b1_idx] = 0.0
+            continue
+        r_s = rc[p0:p1].long() - b0
+        c_s = cc[p0:p1].long()
+        v_s = vc[p0:p1]
+        Xt = _build_int32_csr_forward(r_s.to(torch.int32), c_s.to(torch.int32), v_s.double(), nc_s, G)
+        b1 = torch.matmul(Xt, logP1.double().T).max(dim=1).values.float()
+        top_v = torch.full((nc_s, tk), -1e30, dtype=torch.float64, device=device)
+        top_i = torch.zeros((nc_s, tk), dtype=torch.long, device=device)
+        for s0 in range(0, n_pairs, 64):
+            s1 = min(n_pairs, s0 + 64)
+            mm = torch.matmul(Xt, logP2[s0:s1].double().T)
+            vv, vi = torch.topk(mm, k=min(tk, int(mm.shape[1])), dim=1)
+            top_v, sel = torch.topk(torch.cat([top_v, vv], dim=1), k=tk, dim=1)
+            top_i = torch.gather(torch.cat([top_i, vi + s0], dim=1), 1, sel)
+        best_v = top_v[:, 0].double()
+        vcd = v_s.double()
+        for ki in range(tk):
+            ci = top_i[:, ki]
+            p1_nz = P_mg[pair_i_t[ci][r_s], c_s].double()
+            p2_nz = P_mg[pair_j_t[ci][r_s], c_s].double()
+            dp_nz = p2_nz - p1_nz
+            alpha = torch.full((nc_s,), 0.5, dtype=torch.float64, device=device)
+            for _ in range(4):
+                pmix = (p1_nz + alpha[r_s] * dp_nz).clamp(min=1e-9)
+                ratio = dp_nz / pmix
+                grad = _added((nc_s,), r_s, vcd * ratio)
+                hess = _added((nc_s,), r_s, vcd * ratio * ratio)
+                alpha = (alpha + (grad / hess.clamp(min=1e-6)).clamp(-0.3, 0.3)).clamp(0.05, 0.95)
+            ll2_prof = _added((nc_s,), r_s, vcd * torch.log((p1_nz + alpha[r_s] * dp_nz).clamp(min=1e-9)))
+            best_v = torch.maximum(best_v, ll2_prof)
+        out[b0:b1_idx] = (best_v.float() - b1).clamp(min=0.0)
+    return out
 
 
 def _eval_llr_stream(
@@ -847,41 +860,67 @@ def _calibrate_bls_in_support(
     r_obs_raw: np.ndarray,
     r_syn_raw: np.ndarray,
     r_post: np.ndarray,
-    c_sup: float,
-    sep_sp: float,
+    c_sup: float = 1.0,
+    sep_sp: float = 1.0,
     w_het: float | None = None,
-):
+    r_obs_views_only: np.ndarray | None = None,
+) -> tuple[np.ndarray, float]:
     """Zero-interior Blanchard-Lee-Scott (2010) PU mixture-proportion calibration.
 
-    Under p_obs = (1 - pi) * p_0 + pi * p_1, for any heterotypic ratio threshold t >= 2
-    (1 bit, 2:1 odds of evidence in favor of p_1), P_obs(r >= t) / P_1(r >= t) >= pi. Evaluating
-    directly at the canonical 1-bit (2:1 odds) boundary t = 2 preserves the exact zero interior
-    (returning pi = 0.0 when no observed droplets reach the heterotypic region, with no
-    finite-sample floor). When paired homotypic-control shrinkage w_het is supplied, it
-    replaces the scalar separation gate directly.
+    Uses ``r_obs_raw`` and ``r_syn_raw`` to estimate the smoothly regularized adaptive BLS
+    prevalence bound ``pi_eff`` at ``t* = max(2.0, q_25(r_syn_raw))`` and maps ``r_post`` to
+    posterior doublet probabilities (legacy ``c_sup`` and ``sep_sp`` kwargs are retained for API compatibility).
     """
-    no = len(r_obs_raw)
-    ns = len(r_syn_raw)
-    if no < 3 or ns < 3:
-        return np.zeros(no, dtype=np.float32), 0.0
-
-    ro = r_obs_raw.astype(np.float64)
-    rs = r_syn_raw.astype(np.float64)
-    cs = float(np.clip(c_sup, 0.25, 1.0))
-    thr = 2.0
-    p_syn_ge = float((rs >= thr).mean())
-    p_syn_in = (p_syn_ge - (1.0 - cs)) / cs
-    if p_syn_in <= 0.0:
-        pi_bls = 0.0
-    else:
-        p_obs_ge = float((ro >= thr).mean())
-        pi_bls = float(np.clip(p_obs_ge / p_syn_in, 0.0, 0.45))
-
     w_eff = float(np.clip(w_het, 0.0, 1.0)) if w_het is not None else 1.0
-    pi_eff = w_eff * pi_bls
-    lr = np.maximum(r_post.astype(np.float64), 0.0)
-    denom = (1.0 - pi_eff) + pi_eff * lr
-    prob = np.where(denom > 0.0, (pi_eff * lr) / np.maximum(denom, 1e-30), 0.0).astype(np.float32)
+    return _calibrate_continuous_bls(
+        r_post,
+        r_syn_raw,
+        w_het=w_eff,
+        r_obs_views_only=r_obs_views_only,
+        r_obs_tail=r_obs_raw,
+    )
+
+
+def _calibrate_continuous_bls(
+    r_post_obs: np.ndarray,
+    r_post_syn: np.ndarray,
+    w_het: float,
+    r_obs_views_only: np.ndarray | None = None,
+    r_obs_tail: np.ndarray | None = None,
+) -> tuple[np.ndarray, float]:
+    """Continuous adaptive BLS calibration on r_post with smooth quadratic support regularization.
+
+    Evaluates the distribution-free BLS upper-tail bound at ``t* = max(2.0, q_25(r_post_syn))``,
+    regularized smoothly via ``p_obs_ge * p_syn_ge / (p_syn_ge**2 + 0.05**2)`` so ``pi_bls``
+    vanishes continuously as ``p_syn_ge -> 0``.
+
+    Posterior mapping:
+      - Warmup Pass 1 (unweighted observed kNN denominator, ``r_obs_views_only`` provided):
+        applies the unweighted PU identity ``clip(pi_eff * r_ov, 0, 1)`` directly to observed-
+        denominator kNN views (``r_loc``, ``r_glb``, ``r_sp``) without mixing denominator scales.
+      - Singlet-weighted passes (``r_obs_views_only is None``, denominator ``q_w ~= p_0``):
+        Bayes posterior ``pi_eff * r_post / ((1 - pi_eff) + pi_eff * r_post)``.
+    """
+    no, ns = len(r_post_obs), len(r_post_syn)
+    if no < 5 or ns < 5 or w_het <= 1e-6 or (r_obs_tail is not None and len(r_obs_tail) < 5):
+        return np.zeros(no, dtype=np.float32), 0.0
+    ro = np.maximum(r_post_obs.astype(np.float64), 0.0)
+    rt = ro if r_obs_tail is None else np.maximum(r_obs_tail.astype(np.float64), 0.0)
+    rs = np.maximum(r_post_syn.astype(np.float64), 0.0)
+    t_star = max(2.0, float(np.quantile(rs, 0.25)))
+    p_syn_ge = float((rs >= t_star).mean())
+    p_obs_ge = float((rt >= t_star).mean())
+    if p_syn_ge <= 0.0 or p_obs_ge <= 0.0:
+        return np.zeros(no, dtype=np.float32), 0.0
+    pi_bls = float(np.clip((p_obs_ge * p_syn_ge) / (p_syn_ge * p_syn_ge + 0.05 * 0.05), 0.0, 0.45))
+    pi_eff = float(np.clip(float(w_het) * pi_bls, 0.0, 0.45))
+    if pi_eff <= 1e-6:
+        return np.zeros(no, dtype=np.float32), 0.0
+    if r_obs_views_only is not None:
+        r_ov = np.maximum(r_obs_views_only.astype(np.float64), 0.0)
+        prob = np.clip(pi_eff * r_ov, 0.0, 1.0).astype(np.float32)
+    else:
+        prob = ((pi_eff * ro) / np.maximum((1.0 - pi_eff) + pi_eff * ro, 1e-30)).astype(np.float32)
     return prob, float(pi_eff)
 
 
@@ -892,7 +931,7 @@ def score_doublets_nb_pu(
     sample_starts: np.ndarray,
     n_samples: int,
     G: int,
-    n_passes: int = 2,
+    n_passes: int = 3,
     seed: int = 0,
 ):
     """Per-capture-channel count-physics PU doublet scoring in strictly O(nnz)."""
@@ -907,14 +946,14 @@ def score_doublets_nb_pu(
     pi_d_sample = torch.zeros(n_samples, dtype=torch.float32, device=device)
 
     # Per-cell detected gene counts (>= 0.5 effective molecules; PCR-scale and fractional-EM invariant)
-    ng_all = torch.zeros(N, dtype=torch.float32, device=device)
+    ng_all = torch.zeros(N, dtype=torch.float64, device=device)
     for s_i in range(n_samples):
         st_i, en_i = int(sample_starts[s_i]), int(sample_starts[s_i + 1])
         thr_i = 0.5 * float(phi_s[s_i].item())
         for r0, r1, rl, cl, vl in mat.iter_row_range(st_i, en_i):
             if rl.numel() > 0:
-                ng_all[r0:r1].scatter_add_(0, rl.long(), (vl >= thr_i).float())
-    ng_all = ng_all.clamp(min=1.0)
+                ng_all[r0:r1] += _added((r1 - r0,), rl.long(), (vl >= thr_i).double())
+    ng_all = ng_all.float().clamp(min=1.0)
 
     for s in range(n_samples):
         st, en = int(sample_starts[s]), int(sample_starts[s + 1])
@@ -929,7 +968,8 @@ def score_doublets_nb_pu(
         n_syn_full = min(Nb * 2, 40_000)
         k_nn = max(15, min(60, int(round(math.sqrt(Nb))))) if Nb >= 16 else max(3, Nb - 1)
         gen = torch.Generator(device=device)
-        gen.manual_seed(seed + 19 + 37 * s)
+        _l_sig = int.from_bytes(hashlib.blake2b(np.sort(np.round(L_b.detach().cpu().numpy() * phi_val).astype(np.float32)).tobytes(), digest_size=4).digest(), 'little')
+        gen.manual_seed(int((seed + 19 + _l_sig) & 0x7FFFFFFF))
 
         ls_obs = torch.log(L_b.clamp(min=1.0))
 
@@ -988,11 +1028,9 @@ def score_doublets_nb_pu(
         prob_b = np.zeros(Nb, dtype=np.float32)
         pi_hat = 0.0
         w_het = 0.0
-        sep_net_sp = 0.0
 
         _rp_acc = None
-        _rco_acc = None
-        _rcg_list: list[torch.Tensor] = []
+        _rpg_list: list[torch.Tensor] = []
         n_warmup = max(0, n_passes - 1)
         n_rep = _PASS2_MC_REPS if n_passes > 1 else 1
         for _step in range(n_warmup + n_rep):
@@ -1005,7 +1043,6 @@ def score_doublets_nb_pu(
             kc_gh = min(k_nn, 2 * n_thin - 1)
             n_s_eval = min(n_thin, 4000)
             syn_self = torch.arange(n_ref, n_ref + n_s_eval, dtype=torch.long, device=device)
-            gh_g_self = torch.arange(n_thin, n_thin + n_s_eval, dtype=torch.long, device=device)
 
             w_ref = singlet_w_b[ref_sub] if ref_sub is not None else singlet_w_b
             p_w = w_ref / w_ref.sum().clamp(min=1e-8)
@@ -1049,11 +1086,15 @@ def score_doublets_nb_pu(
             Z_ht, L_ht = project_anscombe_nb_frozen(r_ht, c_ht, v_ht, n_thin, spec_state)
             del r_ht, c_ht, v_ht, r_hom, c_hom, v_hom
 
-            # Depth-thinned heterotypic-vs-homotypic density ratio log(p_glob_thin / p_hom_thin)
+            # Depth-thinned heterotypic-vs-homotypic density ratio log(p_glob_thin / p_hom_thin).
+            # Querying unthinned Z_syn_full matches unthinned observed doublets in Z_b; ght_self
+            # unconditionally masks the thinned child Z_gt[i] of each synthetic parent pair.
+            n_ge = min(n_thin, n_syn, 4000)
+            ght_self = torch.arange(n_thin, n_thin + n_ge, dtype=torch.long, device=device)
             s_ght_o = _knn_log_density_ratio(Z_b, Z_ht, Z_gt, kc_gh, None, use_ivf_above=ivf_thr)
-            s_ght_g = _knn_log_density_ratio(Z_gt[:n_s_eval], Z_ht, Z_gt, kc_gh, gh_g_self)
+            s_ght_g_full = _knn_log_density_ratio(Z_syn_full[:n_ge], Z_ht, Z_gt, kc_gh, ght_self, use_ivf_above=ivf_thr)
 
-            # Paired homotypic-controlled heterotypic shrinkage on Pass 1 (exact unweighted sampling match)
+            # Paired homotypic-controlled heterotypic shrinkage estimated under matched unweighted Pass-1 sampling
             if it == 0:
                 Z_sp_all = _orth_unit_sphere(
                     torch.cat([Z_b_ref, Z_gt, Z_ht], dim=0),
@@ -1077,8 +1118,7 @@ def score_doublets_nb_pu(
                 c_ho = math.sqrt(2.0) * float(torch.erfinv(torch.tensor(min(d_ho, 0.9999), dtype=torch.float64)).item())
                 w_wiener = max(0.0, c_go * c_go - c_ho * c_ho) / max(c_go * c_go, 1e-8)
                 w_js = max(0.0, 1.0 - (4.0 * se_d * se_d) / max(d_net * d_net, 1e-12)) if d_net > 0.0 else 0.0
-                w_het = w_wiener * w_js
-                sep_net_sp = max(0.0, float(np.median(sp_g_go) - np.median(sp_o_go)) - max(0.0, float(np.median(sp_h_ho) - np.median(sp_o_ho))))
+                w_het = float(w_wiener * w_js)
                 del Z_sp_all, Zo_sp, Zg_sp, Zh_sp
             del Z_gt, L_gt, Z_ht, L_ht
 
@@ -1086,7 +1126,7 @@ def score_doublets_nb_pu(
             # On final-pass replicates (_step > n_warmup), singlet_w_b is frozen; local-depth covariates are invariant and lineage/co-expression models are frozen at the first final-pass replicate.
             if (not is_final_pass) or (_step == n_warmup):
                 w_core = (torch.sigmoid(-s_ght_o) * singlet_w_b).clamp(min=0.02)
-                lin_pack = _fit_core_lineages(mat, phi_val, st, en, Z_b, G, s_ght_o, singlet_w_b, gen, seed=seed + 37 * s)
+                lin_pack = _fit_core_lineages(mat, phi_val, st, en, Z_b, G, s_ght_o, singlet_w_b, gen, seed=seed)
                 llr_o = _eval_llr_stream(mat, phi_val, st, en, L_b, G, lin_pack, device, top_k=1)
                 cx_model = _fit_coexpr_exclusivity_stream(mat, phi_val, st, en, G, w_g, w_core, device, max_genes=500)
                 pmi_o = _eval_coexpr_exclusivity_stream(mat, phi_val, st, en, cx_model, device)
@@ -1172,7 +1212,6 @@ def score_doublets_nb_pu(
             ow_use = w_ref if it > 0 else None
             sc_loc_o = _knn_log_density_ratio(U_loc_o, U_loc_ref, U_loc_g, kc, self_pos, use_ivf_above=ivf_thr, obs_weights=ow_use)
             sc_glb_o = _knn_log_density_ratio(U_glb_o, U_glb_ref, U_glb_g, kc, self_pos, use_ivf_above=ivf_thr, obs_weights=ow_use)
-            n_ge = min(n_syn, 4000)
             syn_self_g = torch.arange(n_ref, n_ref + n_ge, dtype=torch.long, device=device)
             sc_loc_g = _knn_log_density_ratio(U_loc_g[:n_ge], U_loc_ref, U_loc_g, kc, syn_self_g, use_ivf_above=ivf_thr, obs_weights=ow_use)
             sc_glb_g = _knn_log_density_ratio(U_glb_g[:n_ge], U_glb_ref, U_glb_g, kc, syn_self_g, use_ivf_above=ivf_thr, obs_weights=ow_use)
@@ -1185,6 +1224,7 @@ def score_doublets_nb_pu(
             Z_spu_g = Z_spu[Nb:]
             Z_spu_ref = Z_spu_o[ref_sub] if ref_sub is not None else Z_spu_o
             sc_sp_o = _knn_log_density_ratio(Z_spu_o, Z_spu_ref, Z_spu_g, kc, self_pos, use_ivf_above=ivf_thr, obs_weights=ow_use)
+            sc_sp_g = _knn_log_density_ratio(Z_spu_g[:n_ge], Z_spu_ref, Z_spu_g, kc, syn_self_g, use_ivf_above=ivf_thr, obs_weights=ow_use)
             del Z_spu, Z_spu_o, Z_spu_g, Z_spu_ref, U_loc_o, U_loc_g, U_loc_ref, U_glb_o, U_glb_g, U_glb_ref
 
             r_loc = torch.exp(sc_loc_o.clamp(-15.0, 15.0))
@@ -1192,7 +1232,9 @@ def score_doublets_nb_pu(
             r_sp = torch.exp(sc_sp_o.clamp(-15.0, 15.0))
             r_loc_g = torch.exp(sc_loc_g.clamp(-15.0, 15.0))
             r_glb_g = torch.exp(sc_glb_g.clamp(-15.0, 15.0))
+            r_sp_g = torch.exp(sc_sp_g.clamp(-15.0, 15.0))
             r_ght_o = torch.exp(s_ght_o.clamp(-15.0, 15.0))
+            r_ght_g = torch.exp(s_ght_g_full.clamp(-15.0, 15.0))
             w_s0 = singlet_w_b / singlet_w_b.sum().clamp(min=1e-8)
             c_loc = max(float((w_s0 * r_loc).sum().item()), 0.25)
             c_glb = max(float((w_s0 * r_glb).sum().item()), 0.25)
@@ -1200,34 +1242,27 @@ def score_doublets_nb_pu(
             c_ght = max(float((w_s0 * r_ght_o).sum().item()), 0.25)
 
             r_post = 0.25 * (r_loc / c_loc + r_glb / c_glb + r_sp / c_sp + r_ght_o / c_ght) * torch.exp(0.5 * llr_o.clamp(0.0, 15.0))
+            r_post_g = 0.25 * (r_loc_g / c_loc + r_glb_g / c_glb + r_sp_g / c_sp + r_ght_g / c_ght) * torch.exp(0.5 * llr_g[:n_ge].clamp(0.0, 15.0))
             score_obs = torch.log(r_post.clamp(min=1e-6, max=1e6))
 
-            r_joint_o = 0.5 * (r_loc / c_loc + r_glb / c_glb)
-            r_joint_g = 0.5 * (r_loc_g / c_loc + r_glb_g / c_glb)
-            r_cal_o = r_joint_o[ref_sub] if ref_sub is not None else r_joint_o
             if is_final_pass and n_rep > 1:
-                if _rp_acc is None:
-                    _rp_acc = r_post.double()
-                    _rco_acc = r_cal_o.double()
-                else:
-                    _rp_acc += r_post.double()
-                    _rco_acc += r_cal_o.double()
-                _rcg_list.append(r_joint_g.detach())
+                _rp_acc = r_post.double() if _rp_acc is None else (_rp_acc + r_post.double())
+                _rpg_list.append(r_post_g.detach())
                 if _step < n_warmup + n_rep - 1:
                     continue
-                inv_r = 1.0 / float(n_rep)
-                r_post = (_rp_acc * inv_r).float()
-                r_cal_o = (_rco_acc * inv_r).float()
-                r_joint_g = torch.cat(_rcg_list, dim=0)
+                r_post = (_rp_acc / float(n_rep)).float()
+                r_post_g = torch.cat(_rpg_list, dim=0)
                 score_obs = torch.log(r_post.clamp(min=1e-6, max=1e6))
 
+            r_obs_v = ((r_loc / c_loc + r_glb / c_glb + r_sp / c_sp) / 3.0).detach().cpu().numpy() if it == 0 else None
             prob_b, pi_hat = _calibrate_bls_in_support(
-                r_cal_o.detach().cpu().numpy(),
-                r_joint_g.detach().cpu().numpy(),
+                r_post.detach().cpu().numpy(),
+                r_post_g.detach().cpu().numpy(),
                 r_post.detach().cpu().numpy(),
                 c_sup=1.0,
-                sep_sp=sep_net_sp,
+                sep_sp=1.0,
                 w_het=w_het,
+                r_obs_views_only=r_obs_v,
             )
             if not is_final_pass:
                 singlet_w_b = torch.as_tensor(1.0 - prob_b, dtype=torch.float32, device=device).clamp(min=0.05)

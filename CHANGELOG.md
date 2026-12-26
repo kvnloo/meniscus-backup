@@ -2,6 +2,14 @@
 
 All notable changes to Meniscus (`meniscus-sc`).
 
+## v0.10.0 (2026-12-26)
+
+### Added & Changed
+- **Calibrated adaptive BLS doublet detection (`_doublet.py`):** Replaces the fixed `t = 2.0` tail cutoff with a continuous adaptive threshold `t* = max(2.0, q_25(r_post_syn))` and smooth quadratic support regularization `p_obs * p_syn / (p_syn^2 + 0.05^2)`, paired with exact unweighted PU warmup on Pass 1 (without mixing denominator scales), matched Pass-1 homotypic-control `w_het`, unconditional thinned self-copy masking, 3-pass iterative singlet-weighted k-NN, and 8-replicate Pass-3 Monte Carlo pooling.
+- **Exact GPU determinism & batch-order symmetry (`_doublet.py`, `_spectral.py`, `model.py`):** Replaces non-deterministic float reductions and cuSPARSE COO query projections with deterministic fixed-point integer reductions (`_added`, `_det_coo_matmul_f64`), per-sample order-invariant independent RNG seeding derived from each channel's sorted library-size hash, and a single CUDA-only scoped determinism guard in `fit_transform` (never mutating global PyTorch state on CPU).
+- **Bounded GPU spectral cache & direct ambient filter (`_spectral.py`, `_ambient.py`):** Adds a memory-budgeted GPU CSR/CSR-transpose operator cache (`_operator_cache`, exact parity vs streamed mode) and replaces cuDNN `conv1d` in `_ambient.py` with an exact direct matrix filter (`_blur`, cutting ~540 MB host RSS (525–547 MB on L40S) and supporting arbitrary kernel widths cleanly while keeping v0.9.0 ambient physics bit-identical).
+- **Regression tests (`tests/test_v010_regressions.py`):** Adds behavioral tests for smooth BLS support regularization, empty-tail finite handling, low-rate doublet precision, batch role-swap symmetry, same-seed determinism, CPU determinism non-mutation, `_blur` replicate edge cases, and zero-soup nulls.
+
 ## v0.9.0 (2026-12-24)
 
 ### Added & Changed
