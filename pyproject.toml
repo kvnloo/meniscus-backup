@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "meniscus-sc"
-version = "0.14.0"
+version = "0.15.0"
 description = "Unified count-physics preprocessing for single-cell RNA-seq with zero-tuning defaults: joint ambient decontamination, doublet detection, denoising, and batch-aware latent representation."
 readme = "README.md"
 license = "MIT"

@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use this software in your research, please cite it as below."
 title: "Meniscus: Unified Count-Physics Single-Cell Preprocessing"
 type: software
-version: "0.14.0"
+version: "0.15.0"
 date-released: "2026-12-27"
 license: MIT
 repository-code: "https://github.com/openevidence/meniscus"

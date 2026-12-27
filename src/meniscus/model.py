@@ -24,6 +24,7 @@ from ._spectral import (
 )
 from ._ambient import decontaminate_ambient_spike_slab_streamed, empties_from_profile, summarise_empties
 from ._doublet import score_doublets_nb_pu, gpu_batched_knn, build_ivf_index
+from ._occupancy import estimate_sample_occupancy_blocks
 from ._alignment import fast_kmeans_anchors, batch_unique_safe_align, project_align_known_batches
 from ._denoising import _cuda_deterministic_scope, denoise_adaptive_manifold_eb, denoise_adaptive_manifold_eb_iter
 
@@ -654,9 +655,40 @@ class Meniscus:
         phi_s = estimate_batch_pcr_factor(mat, sample_starts, S, G_act)
         phi_cell = phi_s[s_idx]
 
+        # 1b. Unsupervised per-sample droplet occupancy (zero-cutoff symmetric molecular + asymmetric log-depth)
+        occ_w_np, occ_ev = estimate_sample_occupancy_blocks(mat, sample_starts, S, G_act)
+        occ_active = (occ_ev > 0.0) and (float(occ_w_np.min()) < 0.9999)
+        occ_t = torch.as_tensor(np.maximum(occ_w_np, 1e-300), dtype=torch.float64, device=device) if occ_active else None
+        occ_keep_np = (occ_w_np >= 0.5) if occ_active else None
+        if occ_keep_np is not None and 50 <= int(occ_keep_np.sum()) < N_full:
+            occ_keep_t = torch.as_tensor(occ_keep_np, dtype=torch.bool, device=device)
+            occ_row_order = (row_order[occ_keep_np] if row_order is not None else np.flatnonzero(occ_keep_np).astype(np.int64))
+            mat_occ = RowBlockMatrix(X_src, device=device, active_genes=active_genes, row_order=occ_row_order)
+            b_occ = b_idx[occ_keep_t] if b_idx is not None else None
+        else:
+            occ_keep_t = None
+            mat_occ = None
+            b_occ = None
+
+        def _run_spectral(phi_c, th_in, *, compute_null, K_fixed):
+            if mat_occ is not None:
+                st_sub = anscombe_nb_svd(
+                    mat_occ, phi_c[occ_keep_t], b_occ, B, th_in,
+                    compute_null=compute_null, K_fixed=K_fixed, seed=self.seed,
+                )
+                Z_all, L_all = project_anscombe_nb_frozen(mat, st_sub, phi_cell=phi_c)
+                st_all = dict(st_sub)
+                st_all["Z"] = Z_all
+                st_all["L"] = L_all
+                return st_all
+            return anscombe_nb_svd(
+                mat, phi_c, b_idx, B, th_in,
+                compute_null=compute_null, K_fixed=K_fixed, seed=self.seed,
+            )
+
         # 2. Pass 1: Fast streamed Anscombe-NB SVD -> aligned micro-states -> unconditional conditional phi_s & theta_g
         th_init = torch.full((G_act,), 10.0, dtype=torch.float32, device=device)
-        p1 = anscombe_nb_svd(mat, phi_cell, b_idx, B, th_init, compute_null=False, K_fixed=30, seed=self.seed)
+        p1 = _run_spectral(phi_cell, th_init, compute_null=False, K_fixed=30)
         M_micro = max(2, min(128, int(round(math.sqrt(N_full) * 0.5))))
         Z_for_theta = (
             batch_unique_safe_align(p1["Z"], b_idx, torch.ones(N_full, device=device), B, n_rounds=3, seed=self.seed)
@@ -677,9 +709,8 @@ class Meniscus:
         del p1, Z_for_theta
 
         # 3. Pass 2: Globally centered self-stopping block Anscombe-NB SVD with 3-draw exact NB parallel null
-        spec_raw = anscombe_nb_svd(
-            mat, phi_cell, b_idx, B, theta_g, compute_null=True, K_fixed=None, seed=self.seed
-        )
+        spec_raw = _run_spectral(phi_cell, theta_g, compute_null=True, K_fixed=None)
+        del mat_occ
         L_eff = spec_raw["L"]
         K_star = spec_raw["K_star"]
         K_raw = spec_raw["K_raw"]
@@ -717,7 +748,7 @@ class Meniscus:
             self.align_state_ = None
         else:
             # 4. Per-capture-channel PU Doublet Detection on frozen asinh-NB-Pearson basis (in-support BLS MPE)
-            dbl = score_doublets_nb_pu(mat, phi_s, spec_raw, sample_starts, S, G_act, seed=self.seed)
+            dbl = score_doublets_nb_pu(mat, phi_s, spec_raw, sample_starts, S, G_act, seed=self.seed, occupancy=occ_t)
             doublet_prob = dbl["doublet_prob"]
             singlet_w = (1.0 - doublet_prob).clamp(min=0.05)
 

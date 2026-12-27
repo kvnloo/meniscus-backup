@@ -89,6 +89,13 @@ def test_compressed_oor_basis_matches_direct_frullani_quadrature():
     bias_comp = H_u @ B_u
     rel_err = float((bias_comp - bias_exact).abs().max().item() / max(float(bias_exact.abs().max().item()), 1.0))
     assert rel_err < 1e-5, f"Compressed OOR bias projection relative error too large: {rel_err:.3e}"
+    # Verify compressed gain basis (W_u, axes) matches exact pointwise Frullani gain gn_ref across extreme exposures
+    H_g = (H_u @ axes) if axes is not None else H_u
+    a0, a1, a2 = plan["A"]
+    a_test = a2[None, :] / (a0[None, :] + d_test[:, None] * a1[None, :]).clamp(min=1e-30)
+    gain_comp = (H_g @ W_u.T) * (1.0 + a_test)
+    gain_err = float((gain_comp - gn_ref).abs().max().item() / max(float(gn_ref.abs().max().item()), 1.0))
+    assert gain_err < 1e-5, f"Compressed OOR gain basis relative error too large: {gain_err:.3e}"
 
 
 def test_ordered_operator_multiblock_and_empty_row_parity():
