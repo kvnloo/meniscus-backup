@@ -2,6 +2,21 @@
 
 All notable changes to Meniscus (`meniscus-sc`).
 
+## v0.12.0 (2026-12-26)
+
+### Added & Changed
+- **Pure-PyTorch Frullani depth-invariant rate SVD (`_directmark.py`, `model.py`):** Replaces the naive `log1p(x / L * L_ref)` rate embedding with an exact Frullani-calibrated log-rate operator and adaptive Chebyshev exposure schedule (zero native CUDA extensions, zero new open statistical constants). Across 6 real cohorts under 3x binomial thinning, mean linear-probe depth AUROC drops from 0.7184 to 0.5328 on refit and from 0.7515 to 0.5491 on unseen inductive `transform()` (20k PBMC 0.8659 to 0.5167 / 0.8823 to 0.5421; Kang IFN-beta 0.6060 to 0.5157 / 0.6982 to 0.5099 with higher cell-type purity 0.8961 to 0.8965 and balanced purity 0.7829 to 0.7838), while lifting Kang `bio_asw` (0.6778 to 0.6786) and `batch_asw` (0.9976 to 0.9977), improving MCV denoising on Heart 10k and PBMC 5p, and maintaining row-independent `transform()`, exact `save()`/`load()` (`max_dZ = 0.0`), and backward-compatible v0.11.0 checkpoint loading.
+- **CPU exact-Gram sparse-transpose fast path (`_spectral.py`):** Computes deterministic float64 `np.bincount` column sums and zero-copy sparse-transpose `D^T @ U_L` on CPU in `_asinh_pearson_stats_streamed`, speeding up matched 8-thread CPU dense Poisson(20) runs 1.34x (7.49s to 5.59s) and Poisson(3) runs 1.26x (6.58s to 5.22s) while preserving 0 spurious components across all 14 dense i.i.d. nulls.
+- **Atomic per-library QC telemetry (`model.py`):** Emits `n_raw_barcodes`, `n_called_singlets`, `n_doublets_removed`, and `ambient_umi_frac` in `adata.uns["meniscus"]` and dictionary returns.
+- **Tests (`tests/test_v012_regressions.py`, `tests/test_v011_regressions.py`):** Added behavioral regression tests for 3x-thinning depth invariance and save/load parity, CPU exact-Gram parity, atomic per-library QC telemetry in `adata.uns['meniscus']`, and direct `seen_together_contracted` parity (`142/142` pytest pass on both PyTorch 2.16.0+cpu and PyTorch 2.8.0+cpu).
+
+## v0.11.0 (2026-12-26)
+
+### Added & Changed
+- **Exact Gram variance contraction (`_spectral.py`):** Replaces the Chebyshev variance approximation in `_asinh_pearson_stats_streamed` and `_asinh_pearson_stats_coo` with the exact column-wise Gram identity, cutting dense variance error from 5.67e-2 to 2.97e-8 and eliminating 233 spurious latent components across 14 dense i.i.d. nulls (233 to 0) while preserving planted ranks (19/19, 7/7) and lifting all-15 doublet accuracy (F1 0.5566 to 0.5599, AUPRC 0.6433 to 0.6486, Brier 0.0731 to 0.0726).
+- **Portable pure-PyTorch GPU engine (`_matrix.py`, `_spectral.py`, `_doublet.py`, `_ambient.py`):** Bounded-VRAM compact GPU CSR caching with per-sample multi-shard GPU gather, shortened spectral lifetimes, 4M-nnz chunked synthetic COO projection, contracted ambient `_by_type` peer sums, sync-free k-NN self-masking, and certified Hellinger-JSD lazy merging accelerate SC3 2.40x (153.14s to 63.84s, VRAM 14.96 to 12.69 GB), Perez 111k 1.76x (194.58s to 110.77s, VRAM 9.23 to 6.35 GB), and all-15 doublets 1.63x (500.50s to 307.65s).
+- **Atlas-scale stability, PyTorch 2.8 warning cure, and full-API determinism (`_ambient.py`, `_doublet.py`, `_denoising.py`, `model.py`):** Minority-weight Bernoulli-KL likelihood prevents binary32 overflow at 10^8+ cluster counts; deterministic sorted `_row_median` and version-aware CUDA determinism scoping eliminate PyTorch 2.8 warning storms (11,348 / 9,808 to 0) and `denoise()` CUDA repeat drift (59,022 / 162,165 to 0).
+
 ## v0.10.0 (2026-12-26)
 
 ### Added & Changed

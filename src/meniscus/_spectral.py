@@ -506,14 +506,26 @@ def _asinh_pearson_stats_streamed(
         dyd = dy.double()
         # Exact Gram column sums for A = D - U_L V_b^T:
         # diag(A^T A) = diag(D^T D) + diag(V_b (U_L^T U_L) V_b^T) - 2 diag((D^T U_L) V_b^T)
-        sum_y += _added((G,), cs, dyd, dim=0)
-        sum_y2 += _added((G,), cs, dyd * dyd, dim=0)
-        _nnz_b = cs.numel()
-        for _c0 in range(0, _nnz_b, 2_000_000):
-            _c1 = min(_nnz_b, _c0 + 2_000_000)
-            du_acc += _added(du_acc.shape, cs[_c0:_c1], dyd[_c0:_c1, None] * U_L[r_g[_c0:_c1]], dim=0)
-        if sum_yb is not None:
-            sum_yb += _added((n_batches * G,), batch_idx[r_g] * G + cs, dyd, dim=0).view(n_batches, G)
+        if device.type == "cpu":
+            cs_np = cs.numpy()
+            dyd_np = dyd.numpy()
+            sum_y += torch.from_numpy(np.bincount(cs_np, weights=dyd_np, minlength=G))
+            sum_y2 += torch.from_numpy(np.bincount(cs_np, weights=dyd_np * dyd_np, minlength=G))
+            D_sp = sp.coo_matrix((dyd_np, (rl.numpy(), cs_np)), shape=(r1 - r0, G))
+            du_acc += torch.from_numpy(np.asarray(D_sp.T @ U_L[r0:r1].numpy(), dtype=np.float64))
+            del D_sp
+            if sum_yb is not None:
+                bi_np = batch_idx[r_g].numpy()
+                sum_yb += torch.from_numpy(np.bincount(bi_np * G + cs_np, weights=dyd_np, minlength=n_batches * G)).view(n_batches, G)
+        else:
+            sum_y += _added((G,), cs, dyd, dim=0)
+            sum_y2 += _added((G,), cs, dyd * dyd, dim=0)
+            _nnz_b = cs.numel()
+            for _c0 in range(0, _nnz_b, 2_000_000):
+                _c1 = min(_nnz_b, _c0 + 2_000_000)
+                du_acc += _added(du_acc.shape, cs[_c0:_c1], dyd[_c0:_c1, None] * U_L[r_g[_c0:_c1]], dim=0)
+            if sum_yb is not None:
+                sum_yb += _added((n_batches * G,), batch_idx[r_g] * G + cs, dyd, dim=0).view(n_batches, G)
         del dyd, dy, y_0
 
         # Smoothly sqrt(N_b)-bounded NB Pearson increment kills single-cell outlier variance spikes

@@ -13,6 +13,7 @@ import scipy.sparse as sp
 import torch
 
 from ._matrix import RowBlockMatrix, build_group_order, validate_sparse_data
+from ._directmark import directmark_rate_svd, project_directmark_frozen
 from ._spectral import (
     resolve_device,
     estimate_batch_pcr_factor,
@@ -739,8 +740,8 @@ class Meniscus:
             #    by zero-constant Smyth-2004 gene weights) + Cross-Batch Alignment (decoupled from Z_snr above
             #    so rare-lineage detection and doublet calibration keep homoskedastic SNR while X_meniscus,
             #    transform(), integration, denoise(), and downstream tools get depth-invariant geometry).
-            spec_rate = depth_norm_rate_svd(
-                mat, phi_cell, L_eff, spec_raw["L_ref"], spec_raw["gene_weight"], K_star, device, seed=self.seed
+            spec_rate = directmark_rate_svd(
+                mat, phi_cell, L_eff, spec_raw["L_ref"], spec_raw["gene_weight"], K_star, device, seed=self.seed, mode="observed"
             )
             spec_raw["Z"] = spec_rate["Z"]
             spec_raw["U"] = spec_rate["U"]
@@ -749,6 +750,7 @@ class Meniscus:
             spec_raw["cm_w"] = spec_rate["cm_w"]
             spec_raw["w_g"] = spec_rate["w_g"]
             spec_raw["emb_mode"] = spec_rate["emb_mode"]
+            spec_raw["dm_plan"] = spec_rate.get("dm_plan")
             if B > 1:
                 Z_final_ord, self.align_state_ = batch_unique_safe_align(
                     spec_raw["Z"], b_idx, singlet_w, B, n_rounds=10, seed=self.seed, return_state=True
@@ -858,6 +860,9 @@ class Meniscus:
             adata.var["meniscus_gene_amplitude"] = gene_amp_full
             adata.var["meniscus_gene_within_batch_share"] = gene_fwin_full
             adata.var["meniscus_gene_svd_scale"] = gene_svd_scale_full
+            n_raw_bc = int(len(rho_i))
+            n_dbl_removed = int(np.sum(pred_dbl_np))
+            amb_umi_frac = float(np.sum(rho_i.astype(np.float64) * cell_totals.astype(np.float64)) / max(float(np.sum(cell_totals.astype(np.float64))), 1.0))
             adata.uns["meniscus"] = {
                 "K_star": int(K_star),
                 "K_raw": int(K_raw),
@@ -867,6 +872,10 @@ class Meniscus:
                 "phi_b": self.phi_b_.tolist(),
                 "phi_s": self.phi_s_.tolist(),
                 "pi_d_batch": dbl["pi_d_batch"].detach().cpu().numpy().tolist(),
+                "n_raw_barcodes": n_raw_bc,
+                "n_called_singlets": int(n_raw_bc - n_dbl_removed),
+                "n_doublets_removed": n_dbl_removed,
+                "ambient_umi_frac": amb_umi_frac,
             }
             return adata
 
@@ -891,6 +900,10 @@ class Meniscus:
             "has_latent_structure": bool(has_latent_structure),
             "n_selected_genes": int(spec_raw["n_selected_genes"]),
             "M_lin": int(amb["M_lin"]),
+            "n_raw_barcodes": int(len(rho_i)),
+            "n_called_singlets": int(len(rho_i) - int(np.sum(pred_dbl_np))),
+            "n_doublets_removed": int(np.sum(pred_dbl_np)),
+            "ambient_umi_frac": float(np.sum(rho_i.astype(np.float64) * cell_totals.astype(np.float64)) / max(float(np.sum(cell_totals.astype(np.float64))), 1.0)),
         }
 
     def transform(
@@ -1014,6 +1027,11 @@ class Meniscus:
                     eff_key = getattr(self, "sample_key_", None)
                     if eff_key is not None and eff_key in adata_q.obs.columns:
                         q_labels = np.asarray(adata_q.obs[eff_key])
+                    else:
+                        eff_bkey = getattr(self, "batch_key_", None)
+                        if eff_bkey is not None and eff_bkey in adata_q.obs.columns:
+                            q_labels = np.asarray(adata_q.obs[eff_bkey])
+                            use_batch_map = True
             if q_labels is not None and (q_labels.ndim != 1 or q_labels.shape[0] != N_q):
                 raise ValueError(f"Label array must be 1-D of length {N_q}, got shape {q_labels.shape}")
 
@@ -1093,7 +1111,15 @@ class Meniscus:
         else:
             phi_q = _estimate_per_cell_phi(mat_q)
 
-        Z_q, _ = project_anscombe_nb_frozen(mat_q, self.spec_state_, phi_cell=phi_q)
+        if self.spec_state_.get("emb_mode") == "rate_log1p" and self.spec_state_.get("dm_plan") is not None:
+            L_q = torch.zeros(mat_q.n_obs, dtype=torch.float64, device=device)
+            for _r0, _r1, _rl, _cl, _vl in mat_q.iter_blocks():
+                if _rl.numel() > 0:
+                    L_q.index_add_(0, _rl.long() + _r0, _vl.double())
+            L_q_eff = (L_q / phi_q.double().clamp(min=1e-12)).clamp(min=1.0)
+            Z_q = project_directmark_frozen(mat_q, phi_q, L_q_eff, self.spec_state_["dm_plan"], self.spec_state_["V"], device)
+        else:
+            Z_q, _ = project_anscombe_nb_frozen(mat_q, self.spec_state_, phi_cell=phi_q)
         align_st = getattr(self, "align_state_", None)
         Z_raw_ref = self.spec_state_.get("Z")
         if not unseen_batch and len(self.phi_b_) > 1:
@@ -1488,6 +1514,18 @@ class Meniscus:
             arrays["var_names"] = np.asarray(self.var_names_, dtype=np.str_)
         if getattr(self, "ambient_fraction_", None) is not None:
             arrays["ambient_fraction"] = np.asarray(self.ambient_fraction_, dtype=np.float32)
+        dm_plan = self.spec_state_.get("dm_plan")
+        if dm_plan is not None:
+            meta["dm_mode"] = str(dm_plan["mode"])
+            meta["dm_R"] = float(dm_plan["R"])
+            meta["dm_lo"] = float(dm_plan["lo"])
+            meta["dm_hi"] = float(dm_plan["hi"])
+            meta["dm_n_nodes"] = int(dm_plan["n_nodes"])
+            arrays["meta_json"] = np.array(json.dumps(meta), dtype=np.str_)
+            for k_dm in ("m", "v", "W_cheb", "B_cheb", "H_mean", "mu_w", "w_e", "B_w"):
+                arrays[f"dm_{k_dm}"] = dm_plan[k_dm].detach().cpu().numpy().astype(np.float64)
+            for idx_a, a_t in enumerate(dm_plan["A"]):
+                arrays[f"dm_A{idx_a}"] = a_t.detach().cpu().numpy().astype(np.float64)
         align_st = getattr(self, "align_state_", None)
         if align_st is not None:
             meta["align_sigma"] = float(align_st["sigma"])
@@ -1539,6 +1577,23 @@ class Meniscus:
                 "n_selected_genes": int(meta.get("n_selected_genes", 0)),
                 "emb_mode": str(meta.get("emb_mode", "asinh_pearson")),
             }
+            if meta.get("emb_mode") == "rate_log1p" and "dm_mode" in meta and "dm_m" in data.files:
+                m.spec_state_["dm_plan"] = {
+                    "mode": str(meta["dm_mode"]),
+                    "R": float(meta["dm_R"]),
+                    "lo": float(meta["dm_lo"]),
+                    "hi": float(meta["dm_hi"]),
+                    "n_nodes": int(meta["dm_n_nodes"]),
+                    "m": torch.as_tensor(data["dm_m"], dtype=torch.float64, device=dev),
+                    "v": torch.as_tensor(data["dm_v"], dtype=torch.float64, device=dev),
+                    "A": tuple(torch.as_tensor(data[f"dm_A{i}"], dtype=torch.float64, device=dev) for i in range(3)),
+                    "W_cheb": torch.as_tensor(data["dm_W_cheb"], dtype=torch.float64, device=dev),
+                    "B_cheb": torch.as_tensor(data["dm_B_cheb"], dtype=torch.float64, device=dev),
+                    "H_mean": torch.as_tensor(data["dm_H_mean"], dtype=torch.float64, device=dev),
+                    "mu_w": torch.as_tensor(data["dm_mu_w"], dtype=torch.float64, device=dev),
+                    "w_e": torch.as_tensor(data["dm_w_e"], dtype=torch.float64, device=dev),
+                    "B_w": torch.as_tensor(data["dm_B_w"], dtype=torch.float64, device=dev),
+                }
             m.Z_ref_ = torch.as_tensor(data["Z_ref"], dtype=torch.float32, device=dev)
             m.active_genes_ = np.asarray(data["active_genes"], dtype=bool)
             m.n_vars_full_ = int(meta["n_vars_full"])
