@@ -8,9 +8,9 @@ import numpy as np
 import torch
 
 from ._alignment import fast_kmeans_anchors
-from ._ambient import _added, _merge_from_counts_matrix
+from ._ambient import _unit, _added, _merge_from_counts_matrix
 from ._matrix import RowBlockMatrix, safe_multinomial
-from ._spectral import project_anscombe_nb_frozen, _build_int32_csr_forward
+from ._spectral import project_anscombe_nb_frozen, _build_int32_csr_forward, _csr_mm
 
 
 def _row_median(x: torch.Tensor) -> torch.Tensor:
@@ -197,6 +197,43 @@ def gpu_batched_knn(
     return _gpu_batched_knn_exact(X_query, X_ref, k=k, self_ref_pos=self_ref_pos, batch_size=batch_size)
 
 
+def _parent_merge_cpu(mat, phi_val, sample_start, p1_loc, p2_loc, n_syn):
+    """Add the two sorted count rows in the same integer units as ``_added``."""
+    rows, cols, values = [], [], []
+    # The reference rounds in blocks of 4,096 parent pairs. Retain exactly its
+    # block boundaries and integer unit, including extreme dynamic ranges.
+    for start in range(0, n_syn, 4096):
+        stop = min(start + 4096, n_syn)
+        left = mat.fetch_rows_csr(p1_loc[start:stop].numpy() + sample_start)
+        right = mat.fetch_rows_csr(p2_loc[start:stop].numpy() + sample_start)
+        terms = left.nnz + right.nnz
+        if not terms:
+            continue
+        lo = torch.as_tensor(left.data, dtype=torch.float32) / phi_val
+        hi = torch.as_tensor(right.data, dtype=torch.float32) / phi_val
+        unit = max(_unit(v, terms) for v in (lo, hi) if v.numel())
+        for side, v in ((left, lo), (right, hi)):
+            side.data = torch.round(v.double() / unit).long().numpy()
+        # CSR addition drops explicit zeros. Keep them when rounding sends an
+        # input to zero: even a zero event occupies a random-stream position.
+        if (left.nnz and left.data.min() == 0) or (right.nnz and right.data.min() == 0):
+            import scipy.sparse as sp
+            joined = sp.vstack((left, right), format="csr")
+            perm = np.arange(2*(stop-start)).reshape(2, -1).T.ravel()
+            joined = joined[perm]
+            summed = sp.csr_matrix((joined.data, joined.indices, joined.indptr[::2]), shape=left.shape)
+            summed.sum_duplicates()
+        else:
+            summed = left + right
+        summed.sort_indices()
+        rows.append(np.repeat(np.arange(start, stop, dtype=np.int32), np.diff(summed.indptr)))
+        cols.append(np.asarray(summed.indices, dtype=np.int32))
+        values.append((summed.data.astype(np.float64) * unit).astype(np.float32))
+    if not rows:
+        return torch.empty(0, dtype=torch.int32), torch.empty(0, dtype=torch.int32), torch.empty(0)
+    return tuple(torch.from_numpy(np.concatenate(part)) for part in (rows, cols, values))
+
+
 def _build_synthetic_doublet_coo_from_sample(
     mat: RowBlockMatrix,
     phi_val: float,
@@ -210,6 +247,8 @@ def _build_synthetic_doublet_coo_from_sample(
     """Form exact physical droplet sums X_{p1} + X_{p2} inside one capture channel in O(nnz_sample)."""
     device = mat.device
     Nb = sample_end - sample_start
+    if device.type == "cpu":
+        return _parent_merge_cpu(mat, phi_val, sample_start, p1_loc, p2_loc, n_syn)
     sample_csr = mat.sample_csr_device(sample_start, sample_end)
     if sample_csr is not None:
         starts, col_s, val_raw = sample_csr
@@ -360,6 +399,7 @@ def _knn_log_density_ratio(
     self_ref_pos: torch.Tensor | None,
     use_ivf_above: int | None = None,
     obs_weights: torch.Tensor | None = None,
+    ivf_index: dict | None = None,
 ) -> torch.Tensor:
     """Symmetric Gaussian-kernel k-NN log density ratio log(p_syn(x) / p_0(x)).
 
@@ -373,7 +413,7 @@ def _knn_log_density_ratio(
     k_eff = min(k_comb, U_all.shape[0] - (1 if self_ref_pos is not None else 0))
     k_eff = max(1, min(k_eff, U_all.shape[0]))
     if use_ivf_above is not None:
-        dists, nbrs = gpu_batched_knn(U_query, U_all, k=k_eff, self_ref_pos=self_ref_pos, use_ivf_above=use_ivf_above)
+        dists, nbrs = gpu_batched_knn(U_query, U_all, k=k_eff, self_ref_pos=self_ref_pos, use_ivf_above=use_ivf_above, ivf_index=ivf_index)
     else:
         dists, nbrs = _gpu_batched_knn_exact(U_query, U_all, k=k_eff, self_ref_pos=self_ref_pos)
     sig = dists[:, k_eff // 2 : k_eff // 2 + 1].clamp(min=1e-4)
@@ -391,6 +431,16 @@ def _knn_log_density_ratio(
         eps_obs = 0.5 * (n_eff_obs / float(max(n_syn, 1)))
         r = ((kw_syn + 0.5) / (kw_sng + eps_obs).clamp(min=1e-6)) * (n_eff_obs / float(max(n_syn, 1)))
     return torch.log(r.clamp(min=1e-6, max=1e6))
+
+def _ratio_pair(obs, ref, synthetic, count, kc, pos, held, ivf, weights):
+    """Share only the reference index. Each query bank keeps its own probe groups."""
+    index = None
+    if obs.device.type == "cpu" and ivf is not None and len(ref) + len(synthetic) > ivf:
+        index = build_ivf_index(torch.cat((ref, synthetic)))
+    measured = _knn_log_density_ratio(obs, ref, synthetic, kc, pos, ivf, weights, index)
+    generated = _knn_log_density_ratio(synthetic[:count], ref, synthetic, kc, held, ivf, weights, index)
+    return measured, generated
+
 
 def _effective_axis_sd(Z_centered: torch.Tensor) -> float:
     """Participation-ratio-normalized single-axis SD of centered coordinates."""
@@ -558,20 +608,31 @@ def _eval_coexpr_exclusivity_coo(
     if model is None or r.numel() == 0:
         return out
     g_map, H, W = model
-    det = v >= 0.5
-    if not det.any():
-        return out
-    rd = r[det].long()
-    cd = g_map[c[det].long()]
-    ok = cd >= 0
-    if not ok.any():
-        return out
-    rb, cb = rd[ok], cd[ok]
-    ord_r = torch.argsort(rb, stable=True)
-    rb, cb = rb[ord_r], cb[ord_r]
-    cnts = torch.bincount(rb, minlength=n_rows)
-    starts = torch.zeros(n_rows + 1, dtype=torch.long, device=device)
-    starts[1:] = torch.cumsum(cnts, dim=0)
+    if device.type == "cpu":
+        mapped = g_map[c.long()]
+        selected = ((v >= 0.5) & (mapped >= 0)).nonzero().flatten()
+        rb, cb = r[selected].long(), mapped[selected]
+        if not len(rb):
+            return out
+        if bool((rb[1:] < rb[:-1]).any()):
+            order = torch.argsort(rb, stable=True)
+            rb, cb = rb[order], cb[order]
+        starts = _row_offsets(rb, n_rows)
+    else:
+        det = v >= 0.5
+        if not det.any():
+            return out
+        rd = r[det].long()
+        cd = g_map[c[det].long()]
+        ok = cd >= 0
+        if not ok.any():
+            return out
+        rb, cb = rd[ok], cd[ok]
+        ord_r = torch.argsort(rb, stable=True)
+        rb, cb = rb[ord_r], cb[ord_r]
+        cnts = torch.bincount(rb, minlength=n_rows)
+        starts = torch.zeros(n_rows + 1, dtype=torch.long, device=device)
+        starts[1:] = torch.cumsum(cnts, dim=0)
     blk = 8192
     for c0 in range(0, n_rows, blk):
         c1 = min(n_rows, c0 + blk)
@@ -696,6 +757,30 @@ def _fit_core_lineages(
     pair_j_t = torch.tensor(pair_j, dtype=torch.long, device=device)
     return P_mg, logP1, logP2, pair_i_t, pair_j_t
 
+def _row_offsets(row, size):
+    """Locate contiguous runs in an ordered row array, including empty rows."""
+    if row.device.type == "cpu":
+        return torch.searchsorted(row.contiguous(), torch.arange(size + 1, dtype=row.dtype))
+    counts = torch.bincount(row.long(), minlength=size)
+    start = torch.zeros(size + 1, dtype=torch.long, device=row.device)
+    start[1:] = torch.cumsum(counts, dim=0)
+    return start
+
+
+def _row_sums(terms, ptr, rows):
+    """Sum a temporary array in the same integer units as the scatter reduction."""
+    if terms.device.type != "cpu":
+        return _added((len(ptr) - 1,), rows, terms)
+    # Both extrema suffice for the shared unit. This consumes only temporaries.
+    lo, hi = torch.aminmax(terms)
+    unit = _unit(torch.stack((lo, hi)), len(terms))
+    values = terms.div_(unit).round_().long().numpy()
+    nonempty = ptr[:-1] != ptr[1:]
+    total = np.zeros(len(ptr) - 1, dtype=np.int64)
+    total[nonempty] = np.add.reduceat(values, ptr[:-1][nonempty])
+    return torch.from_numpy(total).double() * unit
+
+
 def _score_llr_block(
     rc: torch.Tensor,
     cc: torch.Tensor,
@@ -715,9 +800,7 @@ def _score_llr_block(
         order = torch.argsort(rc, stable=True)
         rc, cc, vc = rc[order], cc[order], vc[order]
     out = torch.empty(n_c, dtype=torch.float32, device=device)
-    cnts = torch.bincount(rc.long(), minlength=n_c)
-    starts = torch.zeros(n_c + 1, dtype=torch.long, device=device)
-    starts[1:] = torch.cumsum(cnts, dim=0)
+    starts = _row_offsets(rc, n_c)
     n_pairs = int(logP2.shape[0])
     tk = min(top_k, n_pairs)
     for b0 in range(0, n_c, 4096):
@@ -730,13 +813,16 @@ def _score_llr_block(
         r_s = rc[p0:p1].long() - b0
         c_s = cc[p0:p1].long()
         v_s = vc[p0:p1]
-        Xt = _build_int32_csr_forward(r_s.to(torch.int32), c_s.to(torch.int32), v_s.double(), nc_s, G)
-        b1 = torch.matmul(Xt, logP1.double().T).max(dim=1).values.float()
+        offset = starts[b0:b1_idx + 1] - p0
+        Xt = _build_int32_csr_forward(r_s.to(torch.int32), c_s.to(torch.int32), v_s.double(), nc_s, G, crow=offset.to(torch.int32))
+        if device.type == "cpu":
+            offset = offset.numpy()
+        b1 = _csr_mm(Xt, logP1.double().T).max(dim=1).values.float()
         top_v = torch.full((nc_s, tk), -1e30, dtype=torch.float64, device=device)
         top_i = torch.zeros((nc_s, tk), dtype=torch.long, device=device)
         for s0 in range(0, n_pairs, 64):
             s1 = min(n_pairs, s0 + 64)
-            mm = torch.matmul(Xt, logP2[s0:s1].double().T)
+            mm = _csr_mm(Xt, logP2[s0:s1].double().T)
             vv, vi = torch.topk(mm, k=min(tk, int(mm.shape[1])), dim=1)
             top_v, sel = torch.topk(torch.cat([top_v, vv], dim=1), k=tk, dim=1)
             top_i = torch.gather(torch.cat([top_i, vi + s0], dim=1), 1, sel)
@@ -749,12 +835,14 @@ def _score_llr_block(
             dp_nz = p2_nz - p1_nz
             alpha = torch.full((nc_s,), 0.5, dtype=torch.float64, device=device)
             for _ in range(4):
-                pmix = (p1_nz + alpha[r_s] * dp_nz).clamp(min=1e-9)
+                pmix = alpha[r_s].mul_(dp_nz).add_(p1_nz).clamp_(min=1e-9)
                 ratio = dp_nz / pmix
-                grad = _added((nc_s,), r_s, vcd * ratio)
-                hess = _added((nc_s,), r_s, vcd * ratio * ratio)
+                first = vcd * ratio
+                hess = _row_sums(first * ratio, offset, r_s)
+                grad = _row_sums(first, offset, r_s)
                 alpha = (alpha + (grad / hess.clamp(min=1e-6)).clamp(-0.3, 0.3)).clamp(0.05, 0.95)
-            ll2_prof = _added((nc_s,), r_s, vcd * torch.log((p1_nz + alpha[r_s] * dp_nz).clamp(min=1e-9)))
+            pmix = alpha[r_s].mul_(dp_nz).add_(p1_nz).clamp_(min=1e-9)
+            ll2_prof = _row_sums(pmix.log_().mul_(vcd), offset, r_s)
             best_v = torch.maximum(best_v, ll2_prof)
         out[b0:b1_idx] = (best_v.float() - b1).clamp(min=0.0)
     return out
@@ -783,9 +871,7 @@ def _eval_llr_stream(
             continue
         n_sh = r1 - r0
         ve = vl / phi_val
-        cnts = torch.bincount(rl.long(), minlength=n_sh)
-        starts = torch.zeros(n_sh + 1, dtype=torch.long, device=device)
-        starts[1:] = torch.cumsum(cnts, dim=0)
+        starts = _row_offsets(rl, n_sh)
         for c0 in range(0, n_sh, cell_blk):
             c1_e = min(n_sh, c0 + cell_blk)
             p0, p1_e = int(starts[c0].item()), int(starts[c1_e].item())
@@ -832,9 +918,7 @@ def _eval_llr_coo(
         rl, cl, vl = rl_l[ord_r], c[ord_r], v[ord_r]
     else:
         rl, cl, vl = rl_l, c, v
-    cnts = torch.bincount(rl.long(), minlength=n_rows)
-    starts = torch.zeros(n_rows + 1, dtype=torch.long, device=device)
-    starts[1:] = torch.cumsum(cnts, dim=0)
+    starts = _row_offsets(rl, n_rows)
     cell_blk = 16_384
     for c0 in range(0, n_rows, cell_blk):
         c1_e = min(n_rows, c0 + cell_blk)
@@ -1077,7 +1161,8 @@ def score_doublets_nb_pu(
             idx_t = torch.randint(0, n_ref, (n_thin,), device=device, generator=gen)
             L_tgt = L_b_ref[idx_t]
             if n_thin < n_syn:
-                m_th = r_syn < n_thin
+                m_th = (slice(None, int(torch.searchsorted(r_syn, n_thin)))
+                        if device.type == "cpu" else r_syn < n_thin)
                 r_gs, c_gs, v_gs = r_syn[m_th], c_syn[m_th], v_syn[m_th]
             else:
                 r_gs, c_gs, v_gs = r_syn, c_syn, v_syn
@@ -1212,11 +1297,9 @@ def score_doublets_nb_pu(
             U_glb_ref = U_glb_o[ref_sub] if ref_sub is not None else U_glb_o
 
             ow_use = w_ref if it > 0 else None
-            sc_loc_o = _knn_log_density_ratio(U_loc_o, U_loc_ref, U_loc_g, kc, self_pos, use_ivf_above=ivf_thr, obs_weights=ow_use)
-            sc_glb_o = _knn_log_density_ratio(U_glb_o, U_glb_ref, U_glb_g, kc, self_pos, use_ivf_above=ivf_thr, obs_weights=ow_use)
             syn_self_g = torch.arange(n_ref, n_ref + n_ge, dtype=torch.long, device=device)
-            sc_loc_g = _knn_log_density_ratio(U_loc_g[:n_ge], U_loc_ref, U_loc_g, kc, syn_self_g, use_ivf_above=ivf_thr, obs_weights=ow_use)
-            sc_glb_g = _knn_log_density_ratio(U_glb_g[:n_ge], U_glb_ref, U_glb_g, kc, syn_self_g, use_ivf_above=ivf_thr, obs_weights=ow_use)
+            sc_loc_o, sc_loc_g = _ratio_pair(U_loc_o, U_loc_ref, U_loc_g, n_ge, kc, self_pos, syn_self_g, ivf_thr, ow_use)
+            sc_glb_o, sc_glb_g = _ratio_pair(U_glb_o, U_glb_ref, U_glb_g, n_ge, kc, self_pos, syn_self_g, ivf_thr, ow_use)
 
             Z_spu = _orth_unit_sphere(
                 torch.cat([Z_b, Z_syn_full], dim=0),
@@ -1225,8 +1308,7 @@ def score_doublets_nb_pu(
             Z_spu_o = Z_spu[:Nb]
             Z_spu_g = Z_spu[Nb:]
             Z_spu_ref = Z_spu_o[ref_sub] if ref_sub is not None else Z_spu_o
-            sc_sp_o = _knn_log_density_ratio(Z_spu_o, Z_spu_ref, Z_spu_g, kc, self_pos, use_ivf_above=ivf_thr, obs_weights=ow_use)
-            sc_sp_g = _knn_log_density_ratio(Z_spu_g[:n_ge], Z_spu_ref, Z_spu_g, kc, syn_self_g, use_ivf_above=ivf_thr, obs_weights=ow_use)
+            sc_sp_o, sc_sp_g = _ratio_pair(Z_spu_o, Z_spu_ref, Z_spu_g, n_ge, kc, self_pos, syn_self_g, ivf_thr, ow_use)
             del Z_spu, Z_spu_o, Z_spu_g, Z_spu_ref, U_loc_o, U_loc_g, U_loc_ref, U_glb_o, U_glb_g, U_glb_ref
 
             r_loc = torch.exp(sc_loc_o.clamp(-15.0, 15.0))

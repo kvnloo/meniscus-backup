@@ -29,6 +29,30 @@ import torch
 from ._matrix import RowBlockMatrix
 
 
+def _csr_mm(matrix: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    """Multiply a CSR matrix by a dense matrix in fixed row order on CUDA.
+
+    Repeated CUDA sparse products can differ in reduction order even under
+    deterministic algorithms. Each row is computed as a weighted sum of the
+    corresponding rows of ``rhs`` via ``embedding_bag``, preserving empty rows
+    (including trailing ones) via ``include_last_offset=True``.
+    """
+    if not matrix.is_cuda:
+        return torch.matmul(matrix, rhs)
+    if matrix.shape[0] == 0:
+        return torch.empty((0, rhs.shape[1]), dtype=rhs.dtype, device=rhs.device)
+    if matrix._nnz() == 0:
+        return torch.zeros((matrix.shape[0], rhs.shape[1]), dtype=rhs.dtype, device=rhs.device)
+    return torch.nn.functional.embedding_bag(
+        matrix.col_indices(),
+        rhs,
+        matrix.crow_indices(),
+        mode="sum",
+        per_sample_weights=matrix.values(),
+        include_last_offset=True,
+    )
+
+
 def resolve_device(device: str | torch.device | None = None) -> torch.device:
     if device is None or device == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -59,6 +83,20 @@ def _build_int32_csr_pair(
         row_i32 = row_i32[order]
         col_i32 = col_i32[order]
         val_f32 = val_f32[order]
+    if device.type == "cpu":
+        crow = torch.searchsorted(row_i32.contiguous(), torch.arange(N + 1, dtype=row_i32.dtype), out_int32=True)
+        shard = sp.csr_matrix((val_f32.numpy(), col_i32.numpy(), crow.numpy()), shape=(N, G), copy=False)
+        rev = shard.tocsc()
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=UserWarning)
+            fwd = torch.sparse_csr_tensor(crow, col_i32, val_f32, size=(N, G))
+            adj = torch.sparse_csr_tensor(
+                torch.from_numpy(rev.indptr),
+                torch.from_numpy(rev.indices),
+                torch.from_numpy(rev.data),
+                size=(G, N),
+            )
+        return fwd, adj
     counts_r = torch.bincount(row_i32.long(), minlength=N)
     crow = torch.zeros(N + 1, dtype=torch.int32, device=device)
     crow[1:] = torch.cumsum(counts_r, dim=0).to(torch.int32)
@@ -84,12 +122,14 @@ def _build_int32_csr_forward(
     val_f32: torch.Tensor,
     N: int,
     G: int,
+    crow: torch.Tensor | None = None,
 ):
     """Build forward-only int32 CSR (N x G) for a shard (< 2^31 nnz), avoiding transpose sort."""
     device = val_f32.device
-    counts_r = torch.bincount(row_i32.long(), minlength=N)
-    crow = torch.zeros(N + 1, dtype=torch.int32, device=device)
-    crow[1:] = torch.cumsum(counts_r, dim=0).to(torch.int32)
+    if crow is None:
+        counts_r = torch.bincount(row_i32.long(), minlength=N)
+        crow = torch.zeros(N + 1, dtype=torch.int32, device=device)
+        crow[1:] = torch.cumsum(counts_r, dim=0).to(torch.int32)
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=UserWarning)
         return torch.sparse_csr_tensor(crow, col_i32, val_f32, size=(N, G), device=device)
@@ -1104,10 +1144,10 @@ def _sample_exact_nb_null_edges(
             cm_nw64 = cm_nw.double()
 
             def ata_n(V):
-                H = torch.matmul(Dn_csr, V) - U_Lnf @ (V_bn_wf.T @ V) - (cm_nw @ V)[None, :]
+                H = _csr_mm(Dn_csr, V) - U_Lnf @ (V_bn_wf.T @ V) - (cm_nw @ V)[None, :]
                 Hd = H.double()
                 return (
-                    torch.matmul(Dn_csr_T, H).double()
+                    _csr_mm(Dn_csr_T, H).double()
                     - V_bn_w @ (U_Ln.T @ Hd)
                     - cm_nw64[:, None] * Hd.sum(dim=0, keepdim=True)
                 )
@@ -1120,10 +1160,10 @@ def _sample_exact_nb_null_edges(
             r_n = min(16, max(2, min(n_null, G) - 1))
 
             def mv_n(V):
-                return torch.matmul(Dn_csr, V) - U_Lnf @ (V_bn_wf.T @ V) - (cm_nw @ V)[None, :]
+                return _csr_mm(Dn_csr, V) - U_Lnf @ (V_bn_wf.T @ V) - (cm_nw @ V)[None, :]
 
             def mvt_n(U):
-                return torch.matmul(Dn_csr_T, U) - V_bn_wf @ (U_Lnf.T @ U) - cm_nw[:, None] * U.sum(dim=0, keepdim=True)
+                return _csr_mm(Dn_csr_T, U) - V_bn_wf @ (U_Lnf.T @ U) - cm_nw[:, None] * U.sum(dim=0, keepdim=True)
 
             _, Sn, _ = _converged_power_svd(mv_n, mvt_n, G, r_n, device, gen, min_iter=3, max_iter=12, tol=2e-3)
         wiener_null = torch.where(act_n, wiener_data, torch.zeros_like(wiener_data))
@@ -1232,11 +1272,11 @@ def anscombe_nb_svd(
 
         def mv(V: torch.Tensor) -> torch.Tensor:
             Vd = V.double()
-            return (torch.matmul(D_csr, Vd) - U_L @ (V_b_w.T @ Vd) - (cm_w64 @ Vd)[None, :]).float()
+            return (_csr_mm(D_csr, Vd) - U_L @ (V_b_w.T @ Vd) - (cm_w64 @ Vd)[None, :]).float()
 
         def mvt(U: torch.Tensor) -> torch.Tensor:
             Ud = U.double()
-            return (torch.matmul(D_csr_T, Ud) - V_b_w @ (U_L.T @ Ud) - cm_w64[:, None] * Ud.sum(dim=0, keepdim=True)).float()
+            return (_csr_mm(D_csr_T, Ud) - V_b_w @ (U_L.T @ Ud) - cm_w64[:, None] * Ud.sum(dim=0, keepdim=True)).float()
     elif cached is not None:
         def mv(V: torch.Tensor) -> torch.Tensor:
             Vd = V.double()
@@ -1246,7 +1286,7 @@ def anscombe_nb_svd(
             for r0, r1, fwd, _ in cached:
                 blk = -(U_L[r0:r1] @ v_low) - shift
                 if fwd is not None:
-                    blk = torch.matmul(fwd, Vd) + blk
+                    blk = _csr_mm(fwd, Vd) + blk
                 out[r0:r1] = blk.float()
             return out
 
@@ -1255,7 +1295,7 @@ def anscombe_nb_svd(
             out = -(V_b_w @ (U_L.T @ Ud)) - cm_w64[:, None] * Ud.sum(dim=0, keepdim=True)
             for r0, r1, _, rev in cached:
                 if rev is not None:
-                    out += torch.matmul(rev, Ud[r0:r1])
+                    out += _csr_mm(rev, Ud[r0:r1])
             return out.float()
     else:
         def mv(V: torch.Tensor) -> torch.Tensor:
@@ -1272,7 +1312,7 @@ def anscombe_nb_svd(
                     ve = vl / phi_cell[r_g]
                     vals_w = (_asinh_pearson_delta(ve, L_safe[r_g] * p_glob[cs], inv_th) * w_g[cs]).double()
                     D_blk = _build_int32_csr_forward(rl, cl, vals_w, n_b, G)
-                    blk = torch.matmul(D_blk, Vd) + blk
+                    blk = _csr_mm(D_blk, Vd) + blk
                     del D_blk, vals_w
                 out[r0:r1] = blk.float()
             return out
@@ -1297,7 +1337,7 @@ def anscombe_nb_svd(
                 with warnings.catch_warnings():
                     warnings.filterwarnings("ignore", category=UserWarning)
                     D_blk_T = torch.sparse_csr_tensor(ccol, row_bc, val_bc, size=(G, n_b), device=device)
-                out += torch.matmul(D_blk_T, Ud[r0:r1])
+                out += _csr_mm(D_blk_T, Ud[r0:r1])
                 del D_blk_T, col_ord, col_s, row_bc, val_bc, vals_w
             return out.float()
 
@@ -1314,9 +1354,9 @@ def anscombe_nb_svd(
         def ata(V: torch.Tensor) -> torch.Tensor:
             if single_shard and D_csr is not None and D_csr_T is not None:
                 Vd = V.double()
-                Hd = torch.matmul(D_csr, Vd) - U_L @ (V_b_w.T @ Vd) - (cm_w64 @ Vd)[None, :]
+                Hd = _csr_mm(D_csr, Vd) - U_L @ (V_b_w.T @ Vd) - (cm_w64 @ Vd)[None, :]
                 return (
-                    torch.matmul(D_csr_T, Hd)
+                    _csr_mm(D_csr_T, Hd)
                     - V_b_w @ (U_L.T @ Hd)
                     - cm_w64[:, None] * Hd.sum(dim=0, keepdim=True)
                 )
@@ -1335,8 +1375,8 @@ def anscombe_nb_svd(
                     ve = vl / phi_cell[r_g]
                     vals_w = (_asinh_pearson_delta(ve, L_safe[r_g] * p_glob[cs], inv_th) * w_g[cs]).double()
                     D_blk, D_blk_T = _build_int32_csr_pair(rl, cl, vals_w, n_b, G, assume_row_sorted=True)
-                    Hd_b = torch.matmul(D_blk, Vd) + Hd_b
-                    Y += torch.matmul(D_blk_T, Hd_b)
+                    Hd_b = _csr_mm(D_blk, Vd) + Hd_b
+                    Y += _csr_mm(D_blk_T, Hd_b)
                     del D_blk, D_blk_T, vals_w
                 u_h += U_L[r0:r1].T @ Hd_b
                 h_sum += Hd_b.sum(dim=0, keepdim=True)
@@ -1538,18 +1578,18 @@ def depth_norm_rate_svd(
         Vd = V_in.double()
         shift_g = (cm_ew64 @ Vd)[None, :]
         if cached_single is not None:
-            return (torch.matmul(cached_single[0], Vd) - shift_g).float()
+            return (_csr_mm(cached_single[0], Vd) - shift_g).float()
         out_m = torch.empty((N, Vd.shape[1]), dtype=torch.float64, device=device)
         if cached is not None:
             for r0, r1, fwd, _ in cached:
-                out_m[r0:r1] = -shift_g if fwd is None else torch.matmul(fwd, Vd) - shift_g
+                out_m[r0:r1] = -shift_g if fwd is None else _csr_mm(fwd, Vd) - shift_g
             return out_m.float()
         for r0, r1, rl, cl, vl in mat.iter_blocks():
             if rl.numel() == 0:
                 out_m[r0:r1] = -shift_g
             else:
                 D_b = _build_blk_csr(rl, cl, vl, r0, r1 - r0, need_t=False)
-                out_m[r0:r1] = torch.matmul(D_b, Vd) - shift_g
+                out_m[r0:r1] = _csr_mm(D_b, Vd) - shift_g
                 del D_b
         return out_m.float()
 
@@ -1557,17 +1597,17 @@ def depth_norm_rate_svd(
         Ud = U_in.double()
         out_t = -(cm_ew64[:, None] * Ud.sum(dim=0, keepdim=True))
         if cached_single is not None:
-            return (out_t + torch.matmul(cached_single[1], Ud)).float()
+            return (out_t + _csr_mm(cached_single[1], Ud)).float()
         if cached is not None:
             for r0, r1, _, rev in cached:
                 if rev is not None:
-                    out_t = out_t + torch.matmul(rev, Ud[r0:r1])
+                    out_t = out_t + _csr_mm(rev, Ud[r0:r1])
             return out_t.float()
         for r0, r1, rl, cl, vl in mat.iter_blocks():
             if rl.numel() == 0:
                 continue
             D_bT = _build_blk_csr(rl, cl, vl, r0, r1 - r0, need_t=True)
-            out_t = out_t + torch.matmul(D_bT, Ud[r0:r1])
+            out_t = out_t + _csr_mm(D_bT, Ud[r0:r1])
             del D_bT
         return out_t.float()
 
@@ -1678,7 +1718,7 @@ def project_anscombe_nb_frozen(
                 with warnings.catch_warnings():
                     warnings.filterwarnings("ignore", category=UserWarning)
                     S_b = torch.sparse_csr_tensor(crow, cs_l.to(torch.int32), ts64, size=(nb, G_v), device=device)
-                Z_q64[r0:r1] = torch.matmul(S_b, Vd)
+                Z_q64[r0:r1] = _csr_mm(S_b, Vd)
             Z_q = Z_q64.float()
         else:
             row_q, col_q = mat_or_row, col_or_spec
@@ -1755,7 +1795,7 @@ def project_anscombe_nb_frozen(
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore", category=UserWarning)
                 S_b = torch.sparse_csr_tensor(crow, cl.to(torch.int32), ts64, size=(nb, G_v), device=device)
-            Z_q64[r0:r1] = torch.matmul(S_b, Vd)
+            Z_q64[r0:r1] = _csr_mm(S_b, Vd)
         Z_q = Z_q64.float()
     else:
         row_q, col_q = mat_or_row, col_or_spec
@@ -1822,7 +1862,7 @@ def project_anscombe_nb_frozen(
                     with warnings.catch_warnings():
                         warnings.filterwarnings("ignore", category=UserWarning)
                         S_b = torch.sparse_csr_tensor(crow, cl_b.to(torch.int32), ts64, size=(nb, G_v), device=device)
-                    Z_q64[r0:r1] = torch.matmul(S_b, Vd)
+                    Z_q64[r0:r1] = _csr_mm(S_b, Vd)
                     del rl_b, cl_b, vq_b, ts64, crow, S_b
                 r0 = r1
             Z_q = Z_q64.float()

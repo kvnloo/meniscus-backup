@@ -407,6 +407,10 @@ class RowBlockMatrix:
                 torch.empty(0, dtype=torch.int32, device=self.device),
                 torch.empty(0, dtype=torch.float32, device=self.device),
             )
+        return self._csr_to_device_coo(self.fetch_rows_csr(row_ids_np))
+
+    def fetch_rows_csr(self, row_ids_np: np.ndarray) -> sp.csr_matrix:
+        """Gather complete rows in ordered coordinates, using the active-gene basis."""
         if self._is_csr:
             src_ids = self.row_order[row_ids_np] if self.row_order is not None else row_ids_np
             sub = self._source[src_ids]
@@ -418,7 +422,7 @@ class RowBlockMatrix:
                 sub = sub.astype(np.float32)
             sub.sum_duplicates()
             sub.eliminate_zeros()
-            return self._csr_to_device_coo(sub)
+            return sub
         # Backed HDF5 gather: sort unique row ids for HDF5 read, then index locally
         src_ids = self.row_order[row_ids_np] if self.row_order is not None else row_ids_np
         uniq, inv = np.unique(src_ids, return_inverse=True)
@@ -429,7 +433,7 @@ class RowBlockMatrix:
         sub = sub_u[inv].tocsr()
         sub.sum_duplicates()
         sub.eliminate_zeros()
-        return self._csr_to_device_coo(sub)
+        return sub
 
     def clear_cache(self) -> None:
         self._cached_single = None

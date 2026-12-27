@@ -16,7 +16,67 @@ Built on row-block streamed sparse shards (under 2^31 nonzeros per shard, with b
   <img src="figures/fig1_architecture_and_scaling.png" alt="Meniscus Architecture and Scaling" width="100%">
 </p>
 
-## What Is New in v0.12.0
+## What Is New in v0.13.0
+
+v0.13.0 delivers reproducible CUDA sparse matrix products, complete GPU speed recovery for Frullani rate SVD, faster whole-fit CPU scoring, and singular-Hessian ambient hardening across `_spectral.py`, `_directmark.py`, `_doublet.py`, `_matrix.py`, `_ambient.py`, and `model.py` while keeping zero native CUDA extensions, zero user-facing tuning knobs, and zero new open statistical constants (22 open constants, unchanged from v0.10.0–v0.12.0).
+
+- **Complete GPU speed recovery for Frullani rate SVD (`_directmark.py` — 2.53x faster HMEC-orig, 1.64x faster SC3, 1.40x faster all-15 panel):** Replaces the atomic scatter contraction `cross.index_add_` with sparse-transpose `_csr_mm`, trims negligible trailing Chebyshev modes (`< 1e-9` of peak), and extends bounded-VRAM marked-value caching to multi-block matrices up to 120M nonzeros, cutting HMEC-orig-MULTI from 135.62s to 53.50s (2.53x), SC3 empty from 113.50s to 69.74s (1.63x) and de novo from 112.90s to 68.76s (1.64x), sc3 doublets from 109.74s to 66.63s (1.65x), sc3 3x-thinning refit from 83.18s to 47.16s (1.76x), 20k PBMC empty from 58.36s to 44.81s, Perez 111k PBMC from 123.07s to 111.27s, and total all-15 open doublet wall time from 454.46s to 323.89s while preserving v0.12.0's full 3x-thinning depth invariance (6-cohort mean LinAUROC 0.5328 refit / 0.5491 inductive) and accuracy.
+- **Reproducible CUDA sparse matrix products (`_spectral.py`, `_doublet.py`, `_directmark.py`):** Evaluates CUDA CSR-dense products via fixed-row-order weighted sums (`torch.nn.functional.embedding_bag` in `_csr_mm`, with exact CPU matmul fallback), eliminating repeated-run CUDA reduction-order drift across spectral, doublet, and rate-SVD projections (`mkidney-ch` 2x repeat: 0 flips, `max_dp = 0.0`, 0 warnings on PyTorch 2.8 and 2.16).
+- **Faster matched-thread whole-fit CPU engine (`_doublet.py`, `_matrix.py`, `_spectral.py`):** Compressed parent-row merging, shared IVF density index across observed and synthetic queries, and counting-scatter CPU CSR transpose cut matched 8-thread CPU runtime on top of v0.12.0 from 158.46s to 138.52s (1.14x) on 6-type 4k x 2k and from 261.74s to 234.06s (1.12x) on wide 4k x 20k while lowering host RSS (3357.4 to 3340.9 MB) with exact parity.
+- **Singular-Hessian ambient hardening (`_ambient.py`):** Replaces bare `torch.linalg.solve` in the EM pace update with float64 `torch.linalg.solve_ex` plus a damped Levenberg-Marquardt ridge fallback, preventing `LinAlgError` crashes on degenerate ultra-low-gene sparse libraries with zero numerical change on well-conditioned datasets.
+
+### Paired v0.13.0 Speed, CUDA Repeatability, Depth-Invariance, Accuracy & Memory Benchmarks (Same-Run Paired vs v0.12.0)
+
+Each GPU row ran in isolated OS subprocesses on an NVIDIA L40S GPU on the exact v0.13.0 source tree; CPU rows ran on matched 8-thread Google Cloud Spot CPUs. Every cohort from the v0.12.0 table is preserved below alongside the new v0.13.0 speed and repeatability metrics.
+
+| Benchmark / Cohort | Meniscus v0.12.0 | Meniscus v0.13.0 |
+|---|---:|---:|
+| 3x-thinning 6-cohort mean LinAUROC (Refit / Inductive) | 0.5328 / 0.5491 | **0.5328 / 0.5491** |
+| 3x-thinning 6-cohort mean same-depth k15 (Refit / Inductive) | 0.5443 / 0.5471 | **0.5443 / 0.5471** |
+| 3x-thinning 20k PBMC LinAUROC (Refit / Inductive) | 0.5167 / 0.5421 | **0.5166 / 0.5421** |
+| 3x-thinning PBMC 5p LinAUROC (Refit / Inductive) | 0.5151 / 0.5157 | **0.5151 / 0.5157** |
+| 3x-thinning Heart 10k LinAUROC (Refit / Inductive) | 0.5098 / 0.5182 | **0.5098 / 0.5182** |
+| 3x-thinning Kang IFN-beta LinAUROC (Refit / Inductive) | 0.5157 / 0.5099 | **0.5157 / 0.5099** |
+| 3x-thinning Kang inductive cell-type purity (overall / balanced) | 0.8965 / 0.7838 | **0.8965 / 0.7838** |
+| 3x-thinning PBMC-ch LinAUROC (Refit / Inductive) | 0.5024 / 0.5023 | **0.5024 / 0.5023** |
+| 3x-thinning sc3 LinAUROC (Refit / Inductive / Refit L40S s) | 0.6371 / **0.7065** / 83.18 | **0.6371** / 0.7067 / **47.16** |
+| Matched 8-thread CPU dense Poisson(3) / Poisson(20) wall (s) | 4.72 / 4.75 | **4.70 / 4.73** |
+| Matched 8-thread CPU 6-type 4k x 2k wall (s) / host RSS (MB) | 158.46 / 3260.3 | **138.52 / 3251.8** |
+| Matched 8-thread CPU wide 4k x 20k wall (s) / host RSS (MB) | 261.74 / 3357.4 | **234.06 / 3340.9** |
+| 14 dense i.i.d. nulls total spurious PCs | 0 | **0** |
+| Open-8 doublet panel mean (F1) | 0.5988 | **0.5988** |
+| Same-species 4-cohort mean (F1) | 0.4667 | **0.4668** |
+| Barnyard 4-cohort mean (F1) | 0.7308 | **0.7308** |
+| All-15 open doublet panel (F1 / AUROC / AUPRC / Brier) | 0.5599 / 0.8493 / 0.6486 / 0.0726 | **0.5600 / 0.8493 / 0.6486 / 0.0726** |
+| All-15 open doublet panel total wall time (L40S s) | 454.46 | **323.89** |
+| 10x hgmm 1k v2 doublets (F1) | 1.0000 | **1.0000** |
+| sc3 Next GEM hgmm 10k doublets (F1 / L40S s) | 0.8901 / 109.74 | **0.8901 / 66.63** |
+| Stoeckius CBMC 8k doublets (F1 / AUPRC) | 0.1435 / 0.3313 | **0.1435 / 0.3313** |
+| Xi-Li hm-12k (F1) | 0.8898 | **0.8898** |
+| hm-6k (F1) | 0.8973 | **0.8973** |
+| Xi-Li mkidney-ch (F1) | 0.4771 | **0.4774** |
+| Xi-Li HMEC-rep-MULTI (F1) | 0.3443 | **0.3443** |
+| Xi-Li pbmc-ch (F1) | 0.6195 | **0.6195** |
+| GSE152981 PBMC HTO doublets (F1) | 0.4260 | **0.4260** |
+| HMEC-orig-MULTI (F1 / L40S s) | 0.2883 / 135.62 | **0.2883 / 53.50** |
+| Pure-singlet false doublets (hm-12k / sc3) | 1 / 13 | **1 / 13** |
+| Batch 0-vs-1 role-swap max prob diff | 0.0000 | **0.0000** |
+| CUDA same-seed flips (mkidney-ch) | 0 | **0** |
+| 5-seed doublet call flip share (PBMC 5p) | 5.29% | **5.29%** |
+| PyTorch 2.8 CUDA warnings (mkidney-ch / sc3 doublets) | 0 / 0 | **0 / 0** |
+| PyTorch 2.8 CUDA wall time (mkidney-ch / sc3 doublets s) | 34.50 / 69.55 | **34.06 / 57.50** |
+| Denoise CUDA 2x repeat diffs (PBMC 5p / heart 10k) | 0 / 0 | **0 / 0** |
+| PBMC 5p ambient (empty / de novo unfloored %) | 28.00% / 24.24% | **28.00% / 24.24%** |
+| Brain E18 ambient (empty / de novo unfloored %) | 0.00% / 23.09% | **0.00% / 23.09%** |
+| Heart 10k ambient (empty / de novo unfloored %) | 22.82% / 24.29% | **22.82% / 24.29%** |
+| 20k PBMC ambient (empty / de novo unfloored % / L40S s / VRAM GB) | 32.79% / 32.68% / 58.36 / **7.28** | **32.79% / 32.68% / 44.81** / 9.11 |
+| hgmm 1k v3 barnyard ambient (empty / de novo %) | 81.81% / 81.04% | **81.81% / 81.04%** |
+| sc3 Next GEM hgmm 10k empty (rem % / L40S s / VRAM GB / RSS MB) | 90.85% / 113.50 / **12.69** / 8056.3 | **90.85% / 69.74** / 13.03 / **8031.9** |
+| Perez 111k PBMC 10-batch (L40S s / VRAM GB / RSS MB) | 123.07 / **7.27** / 47238.9 | **111.27** / 8.47 / **47236.8** |
+| Kang IFN-beta latent (batch / bio ASW / L40S s) | 0.9977 / 0.6786 / **32.14** | **0.9977 / 0.6786** / 32.77 |
+| MCV denoising Poisson deviance (heart 10k / PBMC 5p) | 0.07280 / 0.04770 | **0.07280 / 0.04770** |
+
+## Prior Release Highlights (v0.12.0)
 
 v0.12.0 upgrades depth-normalized rate geometry, matched-thread CPU spectral speed, and atomic per-library QC telemetry across `_directmark.py`, `_spectral.py`, and `model.py` while keeping `_ambient.py`, `_doublet.py`, `_matrix.py`, and `_denoising.py` bit-exact with v0.11.0 (100% pure-Python `py3-none-any`, zero native CUDA extensions, zero user-facing tuning knobs, and zero new open statistical constants: 22 open constants, unchanged from v0.11.0).
 
@@ -295,7 +355,7 @@ Each Meniscus row ran in an isolated OS subprocess on an NVIDIA L4 GPU (`24 GB` 
 
 *Historical v0.5.0 benchmark plate (pre-v0.9.0 ambient model); see Tables 1A–1B and Section 1 above for current v0.9.0 exact-truth and real-tissue ambient benchmarks.*
 
-### 3. Blind Held-Out Baseline (v0.8.1 Evaluated; Reference Open Benchmarks (v0.8.4–v0.12.0))
+### 3. Blind Held-Out Baseline (v0.8.1 Evaluated; Reference Open Benchmarks (v0.8.4–v0.13.0))
 
 Evaluated paired on v0.8.1 vs v0.8.0 on untouched held-out cohorts (26/26 runs, 0 warnings; aggregate metrics only). Neither v0.8.2–v0.8.4 nor v0.9.0 consumed a new sealed slot; v0.9.0 replaces `_ambient.py` and makes no sealed ambient claim prior to post-release blind evaluation.
 
@@ -323,7 +383,7 @@ Evaluated paired on v0.8.1 vs v0.8.0 on untouched held-out cohorts (26/26 runs, 
 
 ## Known Issues & Honest Limitations
 
-- **Strictly disjoint preferential-pair doublets (v0.10.0):** In strictly disjoint multi-lineage mixtures where doublets occur exclusively between one single lineage pair, the adaptive BLS threshold `t* = max(2.0, q_25(r_post_syn))` can be dominated by unoccupied synthetic pairs (reducing recall in that edge case); real overlapping-lineage biological conjugates such as PBMC T-cell + Myeloid pairs retain high recall (95.3% at 50:50 and 76.0% at 70:30), and a unified preferential-pair & empty-contaminated doublet estimator is slated for v0.13.0.
+- **Strictly disjoint preferential-pair doublets (v0.10.0):** In strictly disjoint multi-lineage mixtures where doublets occur exclusively between one single lineage pair, the adaptive BLS threshold `t* = max(2.0, q_25(r_post_syn))` can be dominated by unoccupied synthetic pairs (reducing recall in that edge case); real overlapping-lineage biological conjugates such as PBMC T-cell + Myeloid pairs retain high recall (95.3% at 50:50 and 76.0% at 70:30), and a unified preferential-pair & empty-contaminated doublet estimator is slated for v0.14.0.
 - **Equal-depth contract (both modes):** Because v0.9.0 separates soup by depth constancy, both empty-droplet and de novo modes abstain when library depths are equalized (`Var(log L) ~ 0`), protecting housekeeping RNA.
 - **Legacy test updates for v0.9.0:** `test_ambient.py` and `test_invariants_and_validation.py` fixtures were updated from constant depth to `lognormal(0, 0.35)` depth spread, and the 5x-skewed-empties threshold was set to 55% (v0.9.0 removes 60.6% without the circular bulk reading).
 - **Non-raw inputs (`0/1`, `log1p`) with real empties:** Without empty droplets, `0/1` and `log1p` nulls remove 0.00%–0.07% (transformed 12-type nulls: 0.05%–0.08%); with raw real empties, soup-free `0/1` or `log1p` tissue redraws can remove 5%–16% (emitting a non-integer warning). The binary-matrix test uses matching binary 0/1 empties (`0.00%`).
@@ -337,7 +397,7 @@ Evaluated paired on v0.8.1 vs v0.8.0 on untouched held-out cohorts (26/26 runs, 
 - **Unchanged v0.8.4 core notes:** Clean-molecule weighting in `denoise()` trades minor MCV variance (mean +0.000135 Poisson deviance) and leaves residual cross-species tail on `hgmm_1k_v3` (filter doublets and ambient counts before `denoise()`). Shallow 300-UMI `lupus300` still emits 149–592 seed-varying false doublets on seeds 2–4; see `CHANGELOG.md` for full v0.8.1–v0.8.4 details.
 
 <details>
-<summary>Fixed Constants Inventory (Audited across <code>src/meniscus/</code>, v0.12.0)</summary>
+<summary>Fixed Constants Inventory (Audited across <code>src/meniscus/</code>, v0.13.0)</summary>
 
 Meniscus exposes zero user-facing tuning knobs while keeping explicit fixed constants in `src/meniscus/`. Combined 0.5x/2x sweeps (23 variants of 12 constants in `v090_r5_c3_sweep.json`, plus checks on the other 14 module constants and the 0.025 merge floor) show 0 null breaks, 20 sensitive constants in `_ambient.py`, and 8 flat constants (21 open cliffs incl. 1 `_spectral.py` cliff).
 
@@ -345,7 +405,7 @@ Meniscus exposes zero user-facing tuning knobs while keeping explicit fixed cons
   - Sensitive (1–10): `SMOOTH = 0.6`, `STRANGE = 1.2`, `WITNESS = 1.0`, `PROOF = 3.0`, `EXACT = 0.03`, `SWAP_CENTRE = 0.006`, `SWAP_SPREAD = 0.4`, `SWAP_DIFFER = 0.3`, `SWAP_KNOWN = 0.2`, `SWAP_VAGUE = 0.5`.
   - Sensitive (11–20): `SOUP_SPREAD = 0.2`, `DIFFER = (0.0, 0.2, 0.7)`, `STRAY = [0.05, 0.1, 0.2, 0.3]`, `STEP = 0.1`, `ENOUGH = 20`, `SEARCH_GENES = 2000`, `ROUGH_GENES = 1000`, `TAIL = 4.0`, `PRECISE = 0.05`, and `0.025` cluster-merge floor (`_merge_from_counts_matrix`).
   - Flat / grid & numerical (8): `FINE = 0.02`, `ODD_FOLD = 10.0`, `PACE_SPREAD = 0.1`, `EVEN = (0.05, 5.0)`, `LAWLESS = 0.001`, `DEPTH_BINS = 8`, `MAIN_TYPES = 12`, `LAST = 15`, plus chunking (`CHUNK = 2_000_000`, `GENES = 4000`, `TOGETHER = 4`).
-- **`_directmark.py` (v0.12.0, 0 new open statistical constants):** Pure numerical integration / Chebyshev quadrature infrastructure (`_dm_quad_rule` tolerance derived from `sqrt(finfo(float64).eps)`, Chebyshev adaptive doubling cap `n_nodes <= 128`, exponential trapezoidal quadrature + Chebyshev cosine-node interpolation, `45M`-nnz CSR caching threshold, `1 << 22` GPU/CPU scratch tile, and `1e-12`/`1e-30` numerical division guards).
+- **`_directmark.py` (v0.12.0, 0 new open statistical constants):** Pure numerical integration / Chebyshev quadrature infrastructure (`_dm_quad_rule` tolerance derived from `sqrt(finfo(float64).eps)`, Chebyshev adaptive doubling cap `n_nodes <= 128`, exponential trapezoidal quadrature + Chebyshev cosine-node interpolation, `120M`-nnz bounded-VRAM multi-block float32 CSR caching threshold (`45M`-nnz float64 threshold), `1e-9` trailing Chebyshev mode trim, `1 << 22` GPU/CPU scratch tile, and `1e-12`/`1e-30` numerical division guards).
 - **`_spectral.py` (1 open legacy cliff):** `1.08` 3-draw parallel-analysis margin; `L_ref = median(L_eff)` in `Z_rate`; Chebyshev-SVD tolerances, `K_max = 128`, `n_null <= 15_000`, and EB dispersion hyperprior clamps.
 - **`_doublet.py` (v0.10.0):** 4,096-row synthetic doublet chunking, `_PASS2_MC_REPS = 8`, `n_passes = 3`, adaptive BLS quantile `q = 0.25` (smooth open constant), quadratic support scale `0.05` (flat across 0.5x/2x), `k_nn` in [15, 60], `thr >= 2.0`, `pi <= 0.45`, and IVF scaling above 50k refs.
 - **`_alignment.py`, `_denoising.py`, `_matrix.py`, `model.py`:** Soft-assignment `sigma = 0.1`, ridge `0.2`, `k` in `[15, 50]` for `denoise()`, `max_block_nnz = 60_000_000`, packed GPU CSR headroom threshold (`48` bytes/nnz), 2M/4M-nnz streaming slabs in `_spectral.py` (infrastructure/memory tiling only; zero new statistical constants in v0.11.0), and empty-droplet cutoff `Q05(L)`.
@@ -359,7 +419,7 @@ Meniscus exposes zero user-facing tuning knobs while keeping explicit fixed cons
   author = {Tarashansky, Alexander},
   title = {Meniscus: Unified Count-Physics Preprocessing for Single-Cell RNA Sequencing},
   year = {2026},
-  version = {0.12.0},
+  version = {0.13.0},
   url = {https://github.com/openevidence/meniscus}
 }
 ```

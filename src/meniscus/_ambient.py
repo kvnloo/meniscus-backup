@@ -730,7 +730,18 @@ class _Levels:
             if it == rounds:
                 break
             matrix, vector, squares, weight, count, silent, open_, common, known, _ = sums
-            pace = state.pace + torch.linalg.solve(matrix + eye, vector + (t.together - state.pace) / PACE_SPREAD ** 2)
+            _A64 = (matrix + eye).double()
+            _b64 = (vector + (t.together - state.pace) / PACE_SPREAD ** 2).double()
+            if bool(torch.isfinite(_A64).all().item()) and bool(torch.isfinite(_b64).all().item()):
+                _dp, _info = torch.linalg.solve_ex(_A64, _b64)
+                if int(_info.item()) != 0 or not bool(torch.isfinite(_dp).all().item()):
+                    _ridge = torch.eye(_A64.shape[0], dtype=torch.float64, device=_A64.device) * max(1.0, float(_A64.abs().max().item()) * 1e-6)
+                    _dp, _info2 = torch.linalg.solve_ex(_A64.T @ _A64 + _ridge, _A64.T @ _b64)
+                    if int(_info2.item()) != 0 or not bool(torch.isfinite(_dp).all().item()):
+                        _dp = torch.zeros_like(_b64)
+            else:
+                _dp = torch.zeros_like(_b64)
+            pace = state.pace + _dp.to(state.pace.dtype)
             state = state._replace(**dict(zip(("silent", "own"), self.update(state.own, count))), nobody=min(max(float((silent + 0.5) / (open_ + 1)), 1e-4), 0.9999), pace=pace.clamp(0.3, 3),
                                    spread=self.even(squares * state.spread ** 2, weight), common=self.even(common, known), deviation=deviation)
         score = sums[0] + self.prior(state.pace, state.spread, t.together).sum() + self.prior(t.together[:1], state.common[None], t.together[:1]).sum()

@@ -2,6 +2,14 @@
 
 All notable changes to Meniscus (`meniscus-sc`).
 
+## v0.13.0 (2026-12-27)
+
+- **Complete GPU speed recovery for Frullani rate SVD (`_directmark.py`):** Replaced atomic `cross.index_add_` with sparse-transpose `_csr_mm`, added `< 1e-9` trailing Chebyshev mode trimming, and extended bounded-VRAM marked-value CSR caching to multi-block matrices up to 120M nonzeros — accelerating `HMEC-orig-MULTI` 2.53x (135.62s to 53.50s), `sc3` empty 1.63x (113.50s to 69.74s) and de novo 1.64x (112.90s to 68.76s), `sc3` doublets 1.65x (109.74s to 66.63s), `sc3` 3x-thinning refit 1.76x (83.18s to 47.16s), `20k_pbmc` empty (58.36s to 44.81s), `Perez 111k` (123.07s to 111.27s), and the all-15 open doublet panel 1.40x (454.46s to 323.89s) with bit-exact depth invariance and accuracy.
+- **Reproducible CUDA sparse matrix products (`_spectral.py`, `_doublet.py`, `_directmark.py`):** Routed CUDA CSR-dense multiplications through fixed-row-order weighted row sums (`torch.nn.functional.embedding_bag` in `_csr_mm`, CPU matmul fallback), eliminating repeated-run CUDA reduction-order drift (`mkidney-ch` 2x repeat: 0 flips, `max_dp = 0.0`; PyTorch 2.8 CUDA: 0 warnings).
+- **Faster whole-fit CPU scoring (`_doublet.py`, `_matrix.py`, `_spectral.py`):** Added compressed parent-row merging, shared IVF density indexing across observed and synthetic queries, and counting-scatter CPU CSR transposition, speeding matched 8-thread CPU fits by 1.14x on 6-type 4k x 2k (158.46s to 138.52s) and 1.12x on wide 4k x 20k (261.74s to 234.06s) with lower host RSS.
+- **Singular-Hessian ambient hardening (`_ambient.py`):** Replaced bare `torch.linalg.solve` in the EM pace update with float64 `torch.linalg.solve_ex` and a damped Levenberg-Marquardt ridge fallback so degenerate ultra-low-gene libraries recover without `LinAlgError` (`0.0` change on well-conditioned matrices).
+- **Tests & packaging:** Added `tests/test_v013_regressions.py` (146/146 tests passing on both PyTorch 2.16 and PyTorch 2.8); zero new open statistical constants (22 unchanged).
+
 ## v0.12.0 (2026-12-26)
 
 ### Added & Changed

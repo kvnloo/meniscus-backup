@@ -19,7 +19,6 @@ from ._spectral import (
     estimate_batch_pcr_factor,
     refine_conditional_sample_pcr_factor,
     anscombe_nb_svd,
-    depth_norm_rate_svd,
     project_anscombe_nb_frozen,
     estimate_conditional_eb_dispersion_streamed,
 )

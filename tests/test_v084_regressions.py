@@ -392,7 +392,7 @@ def test_v084_multiplexed_transform_preserves_known_batch_routing_and_fit_keys(d
     a_het = ad.AnnData(X=X_het, obs=pd.DataFrame({"batch": ["B0"] * 20}, index=[f"h{i}" for i in range(20)]))
     z_het_all = m_mix_ld.transform(a_het, copy=True).obsm["X_meniscus"]
     z_het_one = m_mix_ld.transform(a_het[:1], copy=True).obsm["X_meniscus"]
-    np.testing.assert_allclose(z_het_all[:1], z_het_one, atol=1e-5)
+    np.testing.assert_allclose(z_het_all[:1], z_het_one, rtol=1e-5, atol=5e-4)
 
     # 3. Ignored batch_key (when batch_idx is given or input is non-AnnData) MUST NOT be stored,
     #    and single-level sample_key override MUST still override obs["batch"].

@@ -3,7 +3,7 @@ from __future__ import annotations
 import math, warnings
 import torch
 from ._matrix import RowBlockMatrix
-from ._spectral import _converged_power_svd
+from ._spectral import _converged_power_svd, _csr_mm
 
 
 def _logratio(t: torch.Tensor) -> torch.Tensor:
@@ -127,8 +127,14 @@ def _dm_schedule(d: torch.Tensor, m: torch.Tensor, v: torch.Tensor, R: float, mo
             old_C = C
             n_nodes *= 2
         G = int(m.numel())
-        W_cheb = C[:, :G].T.contiguous()             # (G, n_nodes)
-        B_cheb = (C[:, G:] * m[None, :]).contiguous()  # (n_nodes, G)
+        c_row_max = C.abs().max(dim=1).values
+        c_peak = float(c_row_max.max().item())
+        if c_peak > 0.0:
+            nz_m = torch.nonzero(c_row_max > 1e-9 * c_peak, as_tuple=False).squeeze(-1)
+            k_keep = int(nz_m[-1].item()) + 1 if nz_m.numel() > 0 else 1
+            C = C[:k_keep].contiguous()
+        W_cheb = C[:, :G].T.contiguous()             # (G, k_keep)
+        B_cheb = (C[:, G:] * m[None, :]).contiguous()  # (k_keep, G)
     return {
         "mode": mode, "R": float(R), "m": m, "v": v, "A": A, "lo": lo, "hi": hi,
         "W_cheb": W_cheb, "B_cheb": B_cheb, "n_nodes": int(W_cheb.shape[1]),
@@ -179,7 +185,7 @@ def directmark_rate_svd(
     mode: str = "observed",
 ) -> dict:
     N, G = mat.n_obs, mat.n_vars
-    if K_use <= 0 or N <= 1:
+    if K_use <= 0 or N <= 1 or G <= 0:
         return {
             "Z": torch.empty((N, 0), dtype=torch.float32, device=device),
             "U": torch.empty((N, 0), dtype=torch.float32, device=device),
@@ -211,44 +217,108 @@ def directmark_rate_svd(
     raw_v = torch.where(m > 0.0, (e_m - b_unb) / m.clamp(min=1e-30), torch.zeros_like(m))
     v = torch.minimum(raw_v, (1.0 - m).clamp(min=0.0)).clamp(min=0.0)
 
-    # 2. Pure-PyTorch Frullani quadrature + Chebyshev log-exposure table
-    plan = _dm_schedule(d_eff, m, v, float(L_ref), mode)
-    W_cheb = plan["W_cheb"]  # (G, n_nodes)
-    B_cheb = plan["B_cheb"]  # (n_nodes, G)
-    a0, a1, a2 = plan["A"]
-    H = _eval_cheb_H(d_eff, plan["lo"], plan["hi"], plan["n_nodes"])  # (N, n_nodes)
+    # 2. Pure-PyTorch Frullani quadrature + Chebyshev log-exposure table on active genes (wiener_data > 0)
+    act_mask = wiener_data > 0
+    act_idx = torch.nonzero(act_mask, as_tuple=False).squeeze(-1)
+    if act_idx.numel() == 0:
+        act_idx = torch.arange(G, device=device, dtype=torch.long)
+        act_mask = torch.ones(G, dtype=torch.bool, device=device)
+    plan_act = _dm_schedule(d_eff, m[act_idx], v[act_idx], float(L_ref), mode)
+    n_nodes = int(plan_act["n_nodes"])
+    W_cheb = torch.zeros((G, n_nodes), dtype=torch.float64, device=device)
+    B_cheb = torch.zeros((n_nodes, G), dtype=torch.float64, device=device)
+    W_cheb[act_idx] = plan_act["W_cheb"]
+    B_cheb[:, act_idx] = plan_act["B_cheb"]
+    A_full = _dm_weights(m, v, float(L_ref), mode)
+    a0, a1, a2 = A_full
+    plan = {
+        "mode": mode, "R": float(L_ref), "m": m, "v": v, "A": A_full,
+        "lo": plan_act["lo"], "hi": plan_act["hi"],
+        "W_cheb": W_cheb, "B_cheb": B_cheb, "n_nodes": n_nodes,
+    }
+    H = _eval_cheb_H(d_eff, plan["lo"], plan["hi"], n_nodes)
     H_mean = H.mean(dim=0)
-    H_c = H - H_mean[None, :]  # centered Chebyshev basis (N, n_nodes)
+    H_c = H - H_mean[None, :]
 
-    # 3. Streamed exact column mean & Gram variance of (U_sparse - 1*mu - H_c @ B_cheb)
+    # 3. Streamed exact column mean & Gram variance via sparse-transpose _csr_mm(U_blk_T, H_c)
     sum_u = torch.zeros(G, dtype=torch.float64, device=device)
     sum_u2 = torch.zeros(G, dtype=torch.float64, device=device)
-    cross = torch.zeros((G, plan["n_nodes"]), dtype=torch.float64, device=device)  # (U^T @ H_c)
+    cross = torch.zeros((G, n_nodes), dtype=torch.float64, device=device)
 
     def _u_vals(rg: torch.Tensor, cs: torch.Tensor, vl: torch.Tensor) -> torch.Tensor:
         xe = vl.double() / phi_cell[rg].double()
         dr = d_eff[rg]
         a_v = a2[cs] / (a0[cs] + dr * a1[cs]).clamp(min=1e-30)
-        # Chunk dot(H[rg], W_cheb[cs]) to cap peak memory on huge blocks
         n_e = int(rg.numel())
         g_e = torch.empty(n_e, dtype=torch.float64, device=device)
-        step = max(1, (1 << 22) // max(plan["n_nodes"], 1))
+        step = max(1, (1 << 22) // max(n_nodes, 1))
         for q0 in range(0, n_e, step):
             q1 = min(q0 + step, n_e)
             g_e[q0:q1] = (H[rg[q0:q1]] * W_cheb[cs[q0:q1]]).sum(dim=1)
         return (xe / dr) * _logratio(xe * a_v) * g_e
 
+    def _build_col_csr(rl_loc: torch.Tensor, cs_loc: torch.Tensor, uv_loc: torch.Tensor, n_b: int):
+        if device.type == "cpu":
+            import scipy.sparse as _sp
+            sh_c = _sp.coo_matrix((uv_loc.numpy(), (cs_loc.numpy(), rl_loc.numpy())), shape=(G, n_b)).tocsr()
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=UserWarning)
+                return torch.sparse_csr_tensor(
+                    torch.from_numpy(sh_c.indptr), torch.from_numpy(sh_c.indices), torch.from_numpy(sh_c.data), size=(G, n_b)
+                ), None, None
+        col_ord = torch.argsort(cs_loc * n_b + rl_loc)
+        col_s = cs_loc[col_ord]; row_s = rl_loc[col_ord].to(torch.int32); val_s = uv_loc[col_ord]
+        ccol = torch.zeros(G + 1, dtype=torch.int32, device=device)
+        ccol[1:] = torch.cumsum(torch.bincount(col_s, minlength=G).to(torch.int32), dim=0, dtype=torch.int32)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=UserWarning)
+            U_T = torch.sparse_csr_tensor(ccol, row_s, val_s, size=(G, n_b), device=device)
+        return U_T, col_s, (ccol, row_s)
+
+    # Check bounded VRAM budget for caching single- or multi-block marked CSRs (eliminates 16x mark recompute on SC3!)
+    _can_cache_blks = True
+    _raw_blks = []
+    _tot_cached_nnz = 0
+    _max_cache_nnz = 120_000_000
     for r0, r1, rl, cl, vl in mat.iter_blocks():
-        if rl.numel() == 0: continue
-        rg = rl.long() + r0; cs = cl.long()
-        uv = _u_vals(rg, cs, vl)
+        if rl.numel() == 0:
+            if _can_cache_blks:
+                _raw_blks.append((r0, r1, None))
+            continue
+        n_b = int(r1 - r0)
+        cs0 = cl.long()
+        m_e = act_mask[cs0]
+        if not bool(m_e.any().item()):
+            if _can_cache_blks:
+                _raw_blks.append((r0, r1, None))
+            continue
+        rl_m = rl[m_e].long(); rg = rl_m + r0; cs = cs0[m_e]; v_e = vl[m_e]
+        uv = _u_vals(rg, cs, v_e)
         sum_u.index_add_(0, cs, uv)
         sum_u2.index_add_(0, cs, uv * uv)
-        # Accumulate cross = U^T @ H_c safely in chunks
-        step = max(1, (1 << 22) // max(plan["n_nodes"], 1))
-        for q0 in range(0, int(rg.numel()), step):
-            q1 = min(q0 + step, int(rg.numel()))
-            cross.index_add_(0, cs[q0:q1], uv[q0:q1, None] * H_c[rg[q0:q1]])
+        U_blk_T, col_s_b, meta_t = _build_col_csr(rl_m, cs, uv, n_b)
+        cross += _csr_mm(U_blk_T, H_c[r0:r1])
+        _tot_cached_nnz += int(rl_m.numel())
+        if _can_cache_blks and _tot_cached_nnz <= _max_cache_nnz:
+            if device.type == "cuda" and _tot_cached_nnz > 45_000_000:
+                _free_b, _ = torch.cuda.mem_get_info(device)
+                if _free_b < _tot_cached_nnz * 32:
+                    _can_cache_blks = False
+                    _raw_blks.clear()
+            if _can_cache_blks:
+                # Keep compact int32 indices + float32/float64 marks per block (multi-block safe!)
+                _dt_keep = torch.float32 if (_tot_cached_nnz > 45_000_000 or len(mat._blocks) > 1) else torch.float64
+                if device.type == "cpu":
+                    _raw_blks.append((r0, r1, (rl_m.to(torch.int32), cs.to(torch.int32), uv.to(_dt_keep), None, None, None)))
+                    del U_blk_T
+                else:
+                    ccol_b, row_s_b = meta_t
+                    _raw_blks.append((r0, r1, (rl_m.to(torch.int32), cs.to(torch.int32), uv.to(_dt_keep), U_blk_T.values().to(_dt_keep), col_s_b.to(torch.int32), (ccol_b, row_s_b))))
+                    del U_blk_T
+        else:
+            _can_cache_blks = False
+            _raw_blks.clear()
+            del U_blk_T, col_s_b, meta_t, uv
 
     inv_N = 1.0 / float(N)
     mu = sum_u * inv_N
@@ -258,38 +328,48 @@ def directmark_rate_svd(
     var = std2 + ((lap @ B_cheb) * B_cheb).sum(dim=0) - 2.0 * (cross_m.T * B_cheb).sum(dim=0)
     w_e = torch.where(var > 1e-12, wiener_data.double() * var.clamp(min=1e-12).rsqrt(), torch.zeros_like(var))
     del sum_u, sum_u2, cross, cross_m, lap, std2, var, s_r, s_r2, s_e, b_unb, e_m, raw_v
-    if device.type == 'cuda':
+
+    cached_blks = None
+    if _can_cache_blks and len(_raw_blks) > 0:
+        cached_blks = []
+        for r0_b, r1_b, payload in _raw_blks:
+            if payload is None:
+                cached_blks.append((r0_b, r1_b, None, None))
+                continue
+            nb_b = int(r1_b - r0_b)
+            rl_32, cs_32, uv_b, rev_uv_b, col_s_32, meta_t = payload
+            rl_l = rl_32.long(); cs_l = cs_32.long()
+            _dt_c = uv_b.dtype
+            if device.type == "cpu":
+                vals_w = (uv_b.double() * w_e[cs_l]).to(_dt_c)
+                import scipy.sparse as _sp
+                crow = torch.searchsorted(rl_32.contiguous(), torch.arange(nb_b + 1, dtype=torch.int32), out_int32=True)
+                sh_c = _sp.csr_matrix((vals_w.numpy(), cs_32.numpy(), crow.numpy()), shape=(nb_b, G), copy=False)
+                rev_c = sh_c.tocsc()
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=UserWarning)
+                    fwd = torch.sparse_csr_tensor(crow, cs_32, vals_w, size=(nb_b, G))
+                    rev = torch.sparse_csr_tensor(torch.from_numpy(rev_c.indptr), torch.from_numpy(rev_c.indices), torch.from_numpy(rev_c.data), size=(G, nb_b))
+                cached_blks.append((r0_b, r1_b, fwd, rev))
+            else:
+                ccol_b, row_s_b = meta_t
+                val_rev_w = (rev_uv_b.double() * w_e[col_s_32.long()]).to(_dt_c)
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=UserWarning)
+                    rev = torch.sparse_csr_tensor(ccol_b, row_s_b, val_rev_w, size=(G, nb_b), device=device)
+                key_r = rl_l * G + cs_l
+                if int(rl_l.numel()) > 1 and bool((key_r[1:] <= key_r[:-1]).any().item()):
+                    ord_r = torch.argsort(key_r); rl_l = rl_l[ord_r]; cs_l = cs_l[ord_r]; uv_b = uv_b[ord_r]
+                vals_w = (uv_b.double() * w_e[cs_l]).to(_dt_c)
+                crow = torch.zeros(nb_b + 1, dtype=torch.int32, device=device)
+                crow[1:] = torch.cumsum(torch.bincount(rl_l, minlength=nb_b).to(torch.int32), dim=0, dtype=torch.int32)
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=UserWarning)
+                    fwd = torch.sparse_csr_tensor(crow, cs_l.to(torch.int32), vals_w, size=(nb_b, G), device=device)
+                cached_blks.append((r0_b, r1_b, fwd, rev))
+        _raw_blks.clear()
+    if device.type == "cuda":
         torch.cuda.empty_cache()
-
-    # Build cached CSR/CSR^T for single-block (or stream for multi-block)
-    def _build_blk(rl_b, cl_b, vl_b, r0_b, nb_b, need_t):
-        nnz_b = int(rl_b.numel())
-        rl_l = rl_b.long(); cs_l = cl_b.long()
-        key_r = rl_l * G + cs_l
-        if nnz_b > 1 and bool((key_r[1:] <= key_r[:-1]).any().item()):
-            ord_r = torch.argsort(key_r); rl_l = rl_l[ord_r]; cs_l = cs_l[ord_r]; vl_use = vl_b[ord_r]
-        else:
-            vl_use = vl_b
-        vals_w = _u_vals(rl_l + r0_b, cs_l, vl_use) * w_e[cs_l]
-        if not need_t:
-            crow = torch.zeros(nb_b + 1, dtype=torch.int32, device=device)
-            crow[1:] = torch.cumsum(torch.bincount(rl_l, minlength=nb_b).to(torch.int32), dim=0, dtype=torch.int32)
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", category=UserWarning)
-                return torch.sparse_csr_tensor(crow, cs_l.to(torch.int32), vals_w, size=(nb_b, G), device=device)
-        col_ord = torch.argsort(cs_l * nb_b + rl_l)
-        col_s = cs_l[col_ord]; row_s = rl_l[col_ord].to(torch.int32); val_s = vals_w[col_ord]
-        ccol = torch.zeros(G + 1, dtype=torch.int32, device=device)
-        ccol[1:] = torch.cumsum(torch.bincount(col_s, minlength=G).to(torch.int32), dim=0, dtype=torch.int32)
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=UserWarning)
-            return torch.sparse_csr_tensor(ccol, row_s, val_s, size=(G, nb_b), device=device)
-
-    cached_single = None
-    if len(mat._blocks) == 1:
-        r0, r1, rl, cl, vl = next(mat.iter_blocks())
-        if 0 < rl.numel() <= 45_000_000:
-            cached_single = (_build_blk(rl, cl, vl, r0, r1 - r0, False), _build_blk(rl, cl, vl, r0, r1 - r0, True))
 
     mu_w = mu * w_e
     B_w = B_cheb * w_e[None, :]  # (n_nodes, G)
@@ -298,19 +378,28 @@ def directmark_rate_svd(
         Vd = V_in.double()
         s_const = (mu_w @ Vd)[None, :]
         s_cheb = H_c @ (B_w @ Vd)
-        if cached_single is not None:
-            return (torch.matmul(cached_single[0], Vd) - s_const - s_cheb).float()
+        if cached_blks is not None:
+            if len(cached_blks) == 1 and cached_blks[0][2] is not None:
+                fwd0 = cached_blks[0][2]
+                return (_csr_mm(fwd0, Vd.to(fwd0.dtype)).double() - s_const - s_cheb).float()
+            out_m = torch.empty((N, Vd.shape[1]), dtype=torch.float64, device=device)
+            for r0_b, r1_b, fwd_b, _ in cached_blks:
+                base_b = -s_const - s_cheb[r0_b:r1_b]
+                out_m[r0_b:r1_b] = base_b if fwd_b is None else (_csr_mm(fwd_b, Vd.to(fwd_b.dtype)).double() + base_b)
+            return out_m.float()
         out_m = torch.empty((N, Vd.shape[1]), dtype=torch.float64, device=device)
         WV = w_e[:, None] * Vd
         for r0, r1, rl, cl, vl in mat.iter_blocks():
             acc = -s_const - s_cheb[r0:r1]
             n_e = int(rl.numel())
             if n_e > 0:
-                step = max(1, (1 << 22) // max(int(Vd.shape[1]), plan["n_nodes"], 1))
+                step = max(1, (1 << 22) // max(int(Vd.shape[1]), n_nodes, 1))
                 for q0 in range(0, n_e, step):
                     q1 = min(q0 + step, n_e)
-                    rl_q = rl[q0:q1].long(); cs_q = cl[q0:q1].long()
-                    uv = _u_vals(rl_q + r0, cs_q, vl[q0:q1])
+                    cs_q0 = cl[q0:q1].long(); mq = act_mask[cs_q0]
+                    if not bool(mq.any().item()): continue
+                    rl_q = rl[q0:q1][mq].long(); cs_q = cs_q0[mq]
+                    uv = _u_vals(rl_q + r0, cs_q, vl[q0:q1][mq])
                     acc.index_add_(0, rl_q, uv[:, None] * WV[cs_q])
             out_m[r0:r1] = acc
         return out_m.float()
@@ -318,19 +407,23 @@ def directmark_rate_svd(
     def mvt(U_in: torch.Tensor) -> torch.Tensor:
         Ud = U_in.double()
         out_t = -(mu_w[:, None] * Ud.sum(dim=0, keepdim=True)) - B_w.T @ (H_c.T @ Ud)
-        if cached_single is not None:
-            return (out_t + torch.matmul(cached_single[1], Ud)).float()
+        if cached_blks is not None:
+            for r0_b, r1_b, _, rev_b in cached_blks:
+                if rev_b is not None:
+                    out_t = out_t + _csr_mm(rev_b, Ud[r0_b:r1_b].to(rev_b.dtype)).double()
+            return out_t.float()
         for r0, r1, rl, cl, vl in mat.iter_blocks():
             n_e = int(rl.numel())
-            if n_e == 0: continue
-            step = max(1, (1 << 22) // max(int(Ud.shape[1]), plan["n_nodes"], 1))
-            for q0 in range(0, n_e, step):
-                q1 = min(q0 + step, n_e)
-                rl_q = rl[q0:q1].long(); cs_q = cl[q0:q1].long()
-                uv = _u_vals(rl_q + r0, cs_q, vl[q0:q1]) * w_e[cs_q]
-                out_t.index_add_(0, cs_q, uv[:, None] * Ud[rl_q + r0])
+            if n_e > 0:
+                step = max(1, (1 << 22) // max(int(Ud.shape[1]), n_nodes, 1))
+                for q0 in range(0, n_e, step):
+                    q1 = min(q0 + step, n_e)
+                    cs_q0 = cl[q0:q1].long(); mq = act_mask[cs_q0]
+                    if not bool(mq.any().item()): continue
+                    rl_q = rl[q0:q1][mq].long(); cs_q = cs_q0[mq]
+                    uv = _u_vals(rl_q + r0, cs_q, vl[q0:q1][mq]) * w_e[cs_q]
+                    out_t.index_add_(0, cs_q, uv[:, None] * Ud[r0 + rl_q])
         return out_t.float()
-
     gen = torch.Generator(device=device)
     gen.manual_seed(int(seed) + 17)
     r_sub = min(K_use + 12, min(N, G) - 1) if min(N, G) > 2 else 1
@@ -342,7 +435,7 @@ def directmark_rate_svd(
     Z_k = mv(V_k)
     S_k = torch.linalg.norm(Z_k.double(), dim=0).clamp(min=1e-12).float()
     U_k = Z_k / S_k[None, :]
-    del cached_single
+    del cached_blks
     plan["H_mean"] = H_mean
     plan["mu_w"] = mu_w
     plan["w_e"] = w_e
