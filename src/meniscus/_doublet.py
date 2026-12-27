@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from ._alignment import fast_kmeans_anchors
-from ._ambient import _unit, _added, _merge_from_counts_matrix
+from ._ambient import _unit, _added, _merge_from_counts_matrix, _segment_totals
 from ._matrix import RowBlockMatrix, safe_multinomial
 from ._spectral import project_anscombe_nb_frozen, _build_int32_csr_forward, _csr_mm
 
@@ -309,10 +309,12 @@ def _build_synthetic_doublet_coo_from_sample(
         keys_s = keys[ord_k]
         v_ord = vc[ord_k]
         del keys, ord_k, vc
-        uniq_keys, inv = torch.unique_consecutive(keys_s, return_inverse=True)
+        uniq_keys, sizes = torch.unique_consecutive(keys_s, return_counts=True)
         del keys_s
-        v_sum = _added((uniq_keys.numel(),), inv, v_ord.double())
-        del inv, v_ord
+        offsets = torch.cat((sizes.new_zeros(1), sizes.cumsum(0)))
+        del sizes
+        v_sum = _segment_totals(v_ord.double(), offsets)
+        del offsets, v_ord
         r_parts.append((uniq_keys // int(G)).to(torch.int32) + s0)
         c_parts.append((uniq_keys % int(G)).to(torch.int32))
         v_parts.append(v_sum.float())
@@ -338,7 +340,12 @@ def _binomial_thin_to_targets(
     device = v_syn.device
     if r_syn.numel() == 0:
         return r_syn, c_syn, v_syn
-    L_syn = _added((n_syn,), r_syn.long(), v_syn.double())
+    # Synthetic parents are coalesced in row order; thinning preserves it.
+    if device.type == "cuda":
+        offsets = torch.searchsorted(r_syn.contiguous(), torch.arange(n_syn + 1, dtype=r_syn.dtype, device=device))
+        L_syn = _segment_totals(v_syn.to(dtype=torch.float64, copy=True), offsets)
+    else:
+        L_syn = _added((n_syn,), r_syn.long(), v_syn.double())
     p_thin = (L_tgt.double() / L_syn.clamp(min=1.0)).clamp(0.0, 1.0).float()
     pe = p_thin[r_syn.long()]
     v_int = torch.floor(v_syn)
@@ -767,10 +774,10 @@ def _row_offsets(row, size):
     return start
 
 
-def _row_sums(terms, ptr, rows):
+def _row_sums(terms, ptr):
     """Sum a temporary array in the same integer units as the scatter reduction."""
     if terms.device.type != "cpu":
-        return _added((len(ptr) - 1,), rows, terms)
+        return _segment_totals(terms, ptr)
     # Both extrema suffice for the shared unit. This consumes only temporaries.
     lo, hi = torch.aminmax(terms)
     unit = _unit(torch.stack((lo, hi)), len(terms))
@@ -838,11 +845,11 @@ def _score_llr_block(
                 pmix = alpha[r_s].mul_(dp_nz).add_(p1_nz).clamp_(min=1e-9)
                 ratio = dp_nz / pmix
                 first = vcd * ratio
-                hess = _row_sums(first * ratio, offset, r_s)
-                grad = _row_sums(first, offset, r_s)
+                hess = _row_sums(first * ratio, offset)
+                grad = _row_sums(first, offset)
                 alpha = (alpha + (grad / hess.clamp(min=1e-6)).clamp(-0.3, 0.3)).clamp(0.05, 0.95)
             pmix = alpha[r_s].mul_(dp_nz).add_(p1_nz).clamp_(min=1e-9)
-            ll2_prof = _row_sums(pmix.log_().mul_(vcd), offset, r_s)
+            ll2_prof = _row_sums(pmix.log_().mul_(vcd), offset)
             best_v = torch.maximum(best_v, ll2_prof)
         out[b0:b1_idx] = (best_v.float() - b1).clamp(min=0.0)
     return out

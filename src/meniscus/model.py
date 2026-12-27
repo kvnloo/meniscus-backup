@@ -13,7 +13,7 @@ import scipy.sparse as sp
 import torch
 
 from ._matrix import RowBlockMatrix, build_group_order, validate_sparse_data
-from ._directmark import directmark_rate_svd, project_directmark_frozen
+from ._directmark import _compile_frozen_query, directmark_rate_svd, project_directmark_frozen
 from ._spectral import (
     resolve_device,
     estimate_batch_pcr_factor,
@@ -795,6 +795,8 @@ class Meniscus:
 
         # Freeze reference state for exact zero-drift online transform() and save()/load()
         self.spec_state_ = {k: (v.detach() if isinstance(v, torch.Tensor) else v) for k, v in spec_raw.items()}
+        # Prepared from the fitted gains and loadings, never from query rows.
+        self._query_response_ = None
         self.active_genes_ = active_genes
         self.n_vars_full_ = G_full
         self.var_names_ = np.asarray(adata.var_names, dtype=str) if is_ad else None
@@ -1116,7 +1118,15 @@ class Meniscus:
                 if _rl.numel() > 0:
                     L_q.index_add_(0, _rl.long() + _r0, _vl.double())
             L_q_eff = (L_q / phi_q.double().clamp(min=1e-12)).clamp(min=1.0)
-            Z_q = project_directmark_frozen(mat_q, phi_q, L_q_eff, self.spec_state_["dm_plan"], self.spec_state_["V"], device)
+            _dm_plan = self.spec_state_["dm_plan"]
+            _t_log_q = L_q_eff.double().clamp(min=1e-6).log()
+            _need_oor = bool(((_t_log_q < _dm_plan["lo"] - 1e-9) | (_t_log_q > _dm_plan["hi"] + 1e-9)).any().item())
+            if _need_oor and getattr(self, "_query_response_", None) is None:
+                self._query_response_ = _compile_frozen_query(_dm_plan, self.spec_state_["V"])
+            Z_q = project_directmark_frozen(
+                mat_q, phi_q, L_q_eff, _dm_plan, self.spec_state_["V"], device,
+                compiled=getattr(self, "_query_response_", None),
+            )
         else:
             Z_q, _ = project_anscombe_nb_frozen(mat_q, self.spec_state_, phi_cell=phi_q)
         align_st = getattr(self, "align_state_", None)
@@ -1636,5 +1646,7 @@ class Meniscus:
                 }
             else:
                 m.align_state_ = None
+            # Derived state: existing checkpoint files need no new fields.
+            m._query_response_ = None
             m.fitted_ = True
             return m

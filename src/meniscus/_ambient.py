@@ -65,6 +65,25 @@ def _unit(value: Tensor, terms: int) -> float:
     return 2.0 ** (math.ceil(math.log2(max(float(value.abs().max()) * terms, 1e-200))) - 62) if value.numel() else 1.0
 
 
+def _segment_totals(terms: Tensor, offsets: Tensor) -> Tensor:
+    """Sum contiguous runs in the same dyadic integer units as _added.
+
+    A prefix has magnitude at most 2**62 plus half the number of terms
+    from rounding, so the signed integers also cover mixed-sign inputs.
+    The offset list includes the final size and may repeat for empty runs.
+    Only a temporary double array is consumed.
+    """
+    if not terms.numel():
+        return terms.new_zeros((len(offsets) - 1, *terms.shape[1:]), dtype=torch.float64)
+    lo, hi = torch.aminmax(terms)
+    unit = _unit(torch.stack((lo, hi)), len(terms))
+    values = terms.div_(unit).round_().long().movedim(0, -1).contiguous()
+    values.cumsum_(-1)
+    at = values.movedim(-1, 0)[(offsets - 1).clamp_min_(0)]
+    at[offsets == 0] = 0
+    return at.diff(dim=0).double() * unit
+
+
 def _added(shape: tuple[int, ...], index: Tensor, value: Tensor, dim: int = 0) -> Tensor:
     """Zeros of this shape with ``value`` added at ``index`` along ``dim``.  A graphics card adds in random order; sums of integers are exact in any."""
     value = value.double()

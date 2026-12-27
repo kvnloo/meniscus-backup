@@ -2,6 +2,12 @@
 
 All notable changes to Meniscus (`meniscus-sc`).
 
+## v0.14.0 (2026-12-27)
+
+- **Ordered-run sparse operator accumulation & peak VRAM reductions (`_directmark.py`, `_spectral.py`, `_doublet.py`, `_matrix.py`, `_ambient.py`):** Reuses bounded row-compressed count operators and accumulates sparse gene moments and synthetic counts in fixed ordered runs — cutting 20k PBMC VRAM by 31% (9.11 to 6.27 GB, wall 46.40 to 42.19s), Perez 111k PBMC VRAM by 25% (8.47 to 6.35 GB, wall 115.86 to 109.21s), HMEC-orig-MULTI wall (53.50 to 45.94s, VRAM 12.42 to 10.69 GB), SC3 empty (71.82 to 61.02s, VRAM 13.03 to 12.70 GB) and de novo (70.76 to 58.91s), sc3 doublets (66.67 to 55.32s; PyTorch 2.8 CUDA 57.48 to 46.23s), and total all-15 open doublet wall time (324.89s to 298.38s) with bit-exact accuracy and 5-class null calibration.
+- **Lazy shared-response compressed out-of-range exposure basis (`_directmark.py`, `model.py`):** Compiles a factored Chebyshev-Lobatto out-of-range exposure response lazily on the first out-of-range `transform()` call (0.0s overhead on `fit()`, `load()`, and in-range `transform()`; zero new checkpoint fields), accelerating SC3 100x OOR queries 30.9x on GPU (42.667s to 1.383s cached, 42.755s to 1.414s cold; 0.01x 34.902s to 1.390s; singleton 10.28ms to 5.12ms; in-range 4.932s to 1.562s) and accelerating matched 8-thread CPU `wide 4k x 20k` 100x OOR queries 146x cold (100.89s to 0.69s) and 220x cached (101.065s to 0.460s) with exact `save()`/`load()` parity.
+- **Tests & packaging:** Added `tests/test_v014_regressions.py` (149/149 tests passing on both PyTorch 2.16 and PyTorch 2.8); zero new open statistical constants (22 unchanged).
+
 ## v0.13.0 (2026-12-27)
 
 - **Complete GPU speed recovery for Frullani rate SVD (`_directmark.py`):** Replaced atomic `cross.index_add_` with sparse-transpose `_csr_mm`, added `< 1e-9` trailing Chebyshev mode trimming, and extended bounded-VRAM marked-value CSR caching to multi-block matrices up to 120M nonzeros — accelerating `HMEC-orig-MULTI` 2.53x (135.62s to 53.50s), `sc3` empty 1.63x (113.50s to 69.74s) and de novo 1.64x (112.90s to 68.76s), `sc3` doublets 1.65x (109.74s to 66.63s), `sc3` 3x-thinning refit 1.76x (83.18s to 47.16s), `20k_pbmc` empty (58.36s to 44.81s), `Perez 111k` (123.07s to 111.27s), and the all-15 open doublet panel 1.40x (454.46s to 323.89s) with bit-exact depth invariance and accuracy.

@@ -33,23 +33,14 @@ def _csr_mm(matrix: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
     """Multiply a CSR matrix by a dense matrix in fixed row order on CUDA.
 
     Repeated CUDA sparse products can differ in reduction order even under
-    deterministic algorithms. Each row is computed as a weighted sum of the
-    corresponding rows of ``rhs`` via ``embedding_bag``, preserving empty rows
-    (including trailing ones) via ``include_last_offset=True``.
+    deterministic algorithms. A row is a weighted sum of the corresponding
+    rows of rhs. The last offset preserves empty rows, including trailing ones.
     """
     if not matrix.is_cuda:
         return torch.matmul(matrix, rhs)
-    if matrix.shape[0] == 0:
-        return torch.empty((0, rhs.shape[1]), dtype=rhs.dtype, device=rhs.device)
-    if matrix._nnz() == 0:
-        return torch.zeros((matrix.shape[0], rhs.shape[1]), dtype=rhs.dtype, device=rhs.device)
     return torch.nn.functional.embedding_bag(
-        matrix.col_indices(),
-        rhs,
-        matrix.crow_indices(),
-        mode="sum",
-        per_sample_weights=matrix.values(),
-        include_last_offset=True,
+        matrix.col_indices(), rhs, matrix.crow_indices(), mode="sum",
+        per_sample_weights=matrix.values(), include_last_offset=True,
     )
 
 
@@ -84,17 +75,16 @@ def _build_int32_csr_pair(
         col_i32 = col_i32[order]
         val_f32 = val_f32[order]
     if device.type == "cpu":
-        crow = torch.searchsorted(row_i32.contiguous(), torch.arange(N + 1, dtype=row_i32.dtype), out_int32=True)
+        # Compressed transpose is a stable counting scatter, including duplicate
+        # and empty rows. No int64 permutation the length of the nonzero array.
+        crow = torch.searchsorted(row_i32.contiguous(), torch.arange(N+1, dtype=row_i32.dtype), out_int32=True)
         shard = sp.csr_matrix((val_f32.numpy(), col_i32.numpy(), crow.numpy()), shape=(N, G), copy=False)
         rev = shard.tocsc()
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=UserWarning)
             fwd = torch.sparse_csr_tensor(crow, col_i32, val_f32, size=(N, G))
             adj = torch.sparse_csr_tensor(
-                torch.from_numpy(rev.indptr),
-                torch.from_numpy(rev.indices),
-                torch.from_numpy(rev.data),
-                size=(G, N),
+                torch.from_numpy(rev.indptr), torch.from_numpy(rev.indices), torch.from_numpy(rev.data), size=(G, N)
             )
         return fwd, adj
     counts_r = torch.bincount(row_i32.long(), minlength=N)
@@ -437,6 +427,18 @@ def _asinh_pearson_delta(ve: torch.Tensor, mu: torch.Tensor, inv_th: float) -> t
     return _ASINH_SCALE * (torch.asinh(((ve - mu) * inv_sig) * inv_s) - torch.asinh((-mu * inv_sig) * inv_s))
 
 
+def _gram_rows(n_genes, genes, rows, weights, basis):
+    """Column sums of the weighted row basis, without repeated index columns."""
+    from ._ambient import _added
+    if genes.device.type != "cuda":
+        return _added((n_genes, basis.shape[1]), genes, weights[:, None] * basis[rows])
+    order = torch.argsort(genes.int(), stable=True)
+    ptr = torch.searchsorted(genes[order], torch.arange(n_genes + 1, dtype=genes.dtype, device=genes.device))
+    return torch.nn.functional.embedding_bag(
+        rows[order], basis, ptr, mode="sum", per_sample_weights=weights[order], include_last_offset=True,
+    )
+
+
 def _asinh_pearson_stats_streamed(
     mat: RowBlockMatrix,
     phi_cell: torch.Tensor,
@@ -563,7 +565,7 @@ def _asinh_pearson_stats_streamed(
             _nnz_b = cs.numel()
             for _c0 in range(0, _nnz_b, 2_000_000):
                 _c1 = min(_nnz_b, _c0 + 2_000_000)
-                du_acc += _added(du_acc.shape, cs[_c0:_c1], dyd[_c0:_c1, None] * U_L[r_g[_c0:_c1]], dim=0)
+                du_acc += _gram_rows(G, cs[_c0:_c1], r_g[_c0:_c1], dyd[_c0:_c1], U_L)
             if sum_yb is not None:
                 sum_yb += _added((n_batches * G,), batch_idx[r_g] * G + cs, dyd, dim=0).view(n_batches, G)
         del dyd, dy, y_0
@@ -701,7 +703,7 @@ def _asinh_pearson_stats_coo(
         _nnz_c = cs.numel()
         for _c0 in range(0, _nnz_c, 2_000_000):
             _c1 = min(_nnz_c, _c0 + 2_000_000)
-            du_acc += _added(du_acc.shape, cs[_c0:_c1], dyd[_c0:_c1, None] * U_L[rs[_c0:_c1]], dim=0)
+            du_acc += _gram_rows(G, cs[_c0:_c1], rs[_c0:_c1], dyd[_c0:_c1], U_L)
 
     sum_y2 = sum_y2 - 2.0 * (V_b * du_acc).sum(dim=1)
     nf = float(max(N, 1))
@@ -1181,7 +1183,7 @@ def _sample_exact_nb_null_edges(
     return s0_norm_max, s1_norm_max
 
 
-def _operator_cache(mat: RowBlockMatrix, weighted):
+def _operator_fits(mat: RowBlockMatrix) -> bool:
     """Retain CSR and CSRᵀ by shard if both fit in one sort's workspace.
 
     Each pair uses two copies of a float64 value and an int32 index per
@@ -1191,11 +1193,20 @@ def _operator_cache(mat: RowBlockMatrix, weighted):
     """
     n = mat.total_nnz
     d = mat.device
-    if n < 0 or d.type != "cuda":
-        return None
+    if n < 0:
+        return False
     need = 24 * n + 4 * (mat.n_obs + len(mat._blocks) * (mat.n_vars + 2))
     scratch = 48 * mat.max_block_nnz
-    if need > scratch or need + scratch > torch.cuda.mem_get_info(d)[0] + torch.cuda.memory_reserved(d) - torch.cuda.memory_allocated(d):
+    if need > scratch:
+        return False
+    if d.type == "cuda":
+        free = torch.cuda.mem_get_info(d)[0] + torch.cuda.memory_reserved(d) - torch.cuda.memory_allocated(d)
+        return need + scratch <= free
+    return True
+
+
+def _operator_cache(mat: RowBlockMatrix, weighted):
+    if mat.device.type != "cuda" or not _operator_fits(mat):
         return None
     pairs = []
     for start, stop, row, col, val in mat.iter_blocks():
@@ -1813,29 +1824,28 @@ def project_anscombe_nb_frozen(
         inv_th = 1.0 / th_med
         N_use = N_q
 
-        from ._ambient import _added as _det_added
-        L_q = _det_added((N_q,), row_q.long(), val_eff_q.double())
-        L_qs = L_q.clamp(min=1.0).float()
-
+        from ._ambient import _segment_totals
         Vd = V.double()
         G_v = int(V.shape[0])
         nnz_q = int(row_q.numel())
         assert nnz_q < (1 << 31), 'Query COO nnz exceeds int32 CSR index capacity'
+        if nnz_q > 1 and bool((row_q[1:] < row_q[:-1]).any().item()):
+            ord_r = torch.argsort(row_q, stable=True)
+            rq_s, cq_s, vq_s = row_q[ord_r], col_q[ord_r], val_eff_q[ord_r]
+            del ord_r
+        else:
+            rq_s, cq_s, vq_s = row_q, col_q, val_eff_q
+        ptr_r = torch.searchsorted(rq_s.contiguous(), torch.arange(N_q + 1, dtype=rq_s.dtype, device=device))
+        if device.type == "cuda":
+            L_q = _segment_totals(vq_s.to(dtype=torch.float64, copy=True), ptr_r)
+        else:
+            from ._ambient import _added
+            L_q = _added((N_q,), rq_s.long(), vq_s.double())
+        L_qs = L_q.clamp(min=1.0).float()
         if nnz_q == 0 or K == 0:
             Z_q = torch.zeros((N_q, K), dtype=torch.float32, device=device)
         else:
-            # Stream row-aligned ~4M-nnz slabs through deterministic float64 CSR SpMM (requires unique (r, c) entries per row; guaranteed by synthetic COO coalescing)
-            if nnz_q > 1 and bool((row_q[1:] < row_q[:-1]).any().item()):
-                ord_r = torch.argsort(row_q.long(), stable=True)
-                rq_s = row_q[ord_r]
-                cq_s = col_q[ord_r]
-                vq_s = val_eff_q[ord_r]
-                del ord_r
-            else:
-                rq_s, cq_s, vq_s = row_q, col_q, val_eff_q
-            cnt_r = torch.bincount(rq_s.long(), minlength=N_q)
-            ptr_r = torch.zeros(N_q + 1, dtype=torch.long, device=device)
-            ptr_r[1:] = torch.cumsum(cnt_r, dim=0)
+            # Stream the same contiguous rows through the forward CSR product.
             ptr_cpu = ptr_r.cpu().numpy()
             Z_q64 = torch.zeros((N_q, K), dtype=torch.float64, device=device)
             slab_nnz = 4_000_000
@@ -1866,7 +1876,7 @@ def project_anscombe_nb_frozen(
                     del rl_b, cl_b, vq_b, ts64, crow, S_b
                 r0 = r1
             Z_q = Z_q64.float()
-            del Z_q64, cnt_r, ptr_r
+            del Z_q64, ptr_r
 
     alpha = math.sqrt(th_med) / _ASINH_SCALE
     U_Lq, V_b = _eval_zero_offset_factors(L_qs, p_glob * inv_th, _ASINH_SCALE, alpha)
