@@ -431,6 +431,7 @@ def _asinh_pearson_stats_streamed(
         nz_c.scatter_add_(0, cs, torch.ones_like(cs))
         if s_xb is not None:
             s_xb.view(-1).scatter_add_(0, batch_idx[r_g] * G + cs, ve)
+        del ve, cs, r_g, rl, cl, vl
 
     L_safe64 = L.clamp(min=1.0)
     L_safe = L_safe64.float()
@@ -442,9 +443,11 @@ def _asinh_pearson_stats_streamed(
     b_g = p_glob * inv_th
     alpha = math.sqrt(th_use) / _ASINH_SCALE
 
+    from ._ambient import _added
     U_L, V_b = _eval_zero_offset_factors(L_safe, b_g, _ASINH_SCALE, alpha)
     sum_y = -(V_b @ U_L.sum(dim=0))
-    sum_y2 = _eval_zero_offset_sq_sum("y2", L_safe, b_g, _ASINH_SCALE * _ASINH_SCALE, alpha)
+    sum_y2 = ((V_b @ (U_L.T @ U_L)) * V_b).sum(dim=1)
+    du_acc = torch.zeros_like(V_b)
 
     sum_yb = None
     if use_b:
@@ -497,28 +500,43 @@ def _asinh_pearson_stats_streamed(
         y_0 = _ASINH_SCALE * torch.asinh(r_0 * inv_s)
         y_x = _ASINH_SCALE * torch.asinh(((ve - mu) * inv_sig) * inv_s)
         dy = y_x - y_0
+        del y_x, mu
         if single_shard:
             dy_nz_single = dy
         dyd = dy.double()
-        # (y_0 + dy)^2 - y_0^2 = dy^2 + 2 * y_0 * dy
-        sum_y.scatter_add_(0, cs, dyd)
-        sum_y2.scatter_add_(0, cs, dyd * dyd + 2.0 * y_0.double() * dyd)
+        # Exact Gram column sums for A = D - U_L V_b^T:
+        # diag(A^T A) = diag(D^T D) + diag(V_b (U_L^T U_L) V_b^T) - 2 diag((D^T U_L) V_b^T)
+        sum_y += _added((G,), cs, dyd, dim=0)
+        sum_y2 += _added((G,), cs, dyd * dyd, dim=0)
+        _nnz_b = cs.numel()
+        for _c0 in range(0, _nnz_b, 2_000_000):
+            _c1 = min(_nnz_b, _c0 + 2_000_000)
+            du_acc += _added(du_acc.shape, cs[_c0:_c1], dyd[_c0:_c1, None] * U_L[r_g[_c0:_c1]], dim=0)
         if sum_yb is not None:
-            sum_yb.view(-1).scatter_add_(0, batch_idx[r_g] * G + cs, dyd)
+            sum_yb += _added((n_batches * G,), batch_idx[r_g] * G + cs, dyd, dim=0).view(n_batches, G)
+        del dyd, dy, y_0
 
         # Smoothly sqrt(N_b)-bounded NB Pearson increment kills single-cell outlier variance spikes
         if p_bg is not None and cb_p is not None:
+            del inv_sig, r_0
             bi = batch_idx[r_g]
             mu_b = L_safe[r_g] * p_bg[bi, cs]
             is_b = torch.rsqrt((mu_b + (mu_b * mu_b) * inv_th).clamp(min=1e-18))
             r0_b = -mu_b * is_b
             ce = cb_p[bi]
             dp = (ce * torch.tanh((ve * is_b) / ce)).double()
+            del ce, is_b, mu_b, bi
             sum_p2.scatter_add_(0, cs, dp * dp + 2.0 * r0_b.double() * dp)
+            del r0_b
         else:
             dp = (c_p * torch.tanh((ve * inv_sig) / c_p)).double()
+            del inv_sig
             sum_p2.scatter_add_(0, cs, dp * dp + 2.0 * r_0.double() * dp)
+            del r_0
+        del dp, cs, r_g, rl, cl, vl, ve
 
+    sum_y2 = sum_y2 - 2.0 * (V_b * du_acc).sum(dim=1)
+    del du_acc
     nf = float(max(N, 1))
     cm_y = (sum_y / nf).float()
     v_y_tot = ((sum_y2 - (sum_y * sum_y) / nf) / nf).clamp(min=1e-6).float()
@@ -605,9 +623,11 @@ def _asinh_pearson_stats_coo(
     b_g = p_glob * inv_th
     alpha = math.sqrt(th_use) / _ASINH_SCALE
 
+    from ._ambient import _added
     U_L, V_b = _eval_zero_offset_factors(L_safe, b_g, _ASINH_SCALE, alpha)
     sum_y = -(V_b @ U_L.sum(dim=0))
-    sum_y2 = _eval_zero_offset_sq_sum("y2", L_safe, b_g, _ASINH_SCALE * _ASINH_SCALE, alpha)
+    sum_y2 = ((V_b @ (U_L.T @ U_L)) * V_b).sum(dim=1)
+    du_acc = torch.zeros_like(V_b)
 
     nnz = row.numel()
     dy_nz = torch.empty(nnz, dtype=torch.float32, device=device)
@@ -624,9 +644,14 @@ def _asinh_pearson_stats_coo(
         dy = y_x - y_0
         dy_nz[s0:e0] = dy
         dyd = dy.double()
-        sum_y.scatter_add_(0, cs, dyd)
-        sum_y2.scatter_add_(0, cs, dyd * dyd + 2.0 * y_0.double() * dyd)
+        sum_y += _added((G,), cs, dyd, dim=0)
+        sum_y2 += _added((G,), cs, dyd * dyd, dim=0)
+        _nnz_c = cs.numel()
+        for _c0 in range(0, _nnz_c, 2_000_000):
+            _c1 = min(_nnz_c, _c0 + 2_000_000)
+            du_acc += _added(du_acc.shape, cs[_c0:_c1], dyd[_c0:_c1, None] * U_L[rs[_c0:_c1]], dim=0)
 
+    sum_y2 = sum_y2 - 2.0 * (V_b * du_acc).sum(dim=1)
     nf = float(max(N, 1))
     cm_y = (sum_y / nf).float()
     v_y = ((sum_y2 - (sum_y * sum_y) / nf) / nf).clamp(min=1e-6).float()
@@ -1747,19 +1772,49 @@ def project_anscombe_nb_frozen(
         if nnz_q == 0 or K == 0:
             Z_q = torch.zeros((N_q, K), dtype=torch.float32, device=device)
         else:
-            rl = row_q.long()
-            cl = col_q.long()
-            # Lexicographically sort by (row, col) so cuSPARSE float64 SpMM is deterministic and zero-copy
-            key = rl * G_v + cl
-            if nnz_q > 1 and bool((key[1:] <= key[:-1]).any().item()):
-                ord_k = torch.argsort(key)
-                rl = rl[ord_k]
-                cl = cl[ord_k]
-                vq = val_eff_q[ord_k]
+            # Stream row-aligned ~4M-nnz slabs through deterministic float64 CSR SpMM (requires unique (r, c) entries per row; guaranteed by synthetic COO coalescing)
+            if nnz_q > 1 and bool((row_q[1:] < row_q[:-1]).any().item()):
+                ord_r = torch.argsort(row_q.long(), stable=True)
+                rq_s = row_q[ord_r]
+                cq_s = col_q[ord_r]
+                vq_s = val_eff_q[ord_r]
+                del ord_r
             else:
-                vq = val_eff_q
-            ts64 = (_asinh_pearson_delta(vq, L_qs[rl] * p_glob[cl], inv_th) * w_g[cl]).double()
-            Z_q = _det_coo_matmul_f64(rl, cl, ts64, N_q, Vd).float()
+                rq_s, cq_s, vq_s = row_q, col_q, val_eff_q
+            cnt_r = torch.bincount(rq_s.long(), minlength=N_q)
+            ptr_r = torch.zeros(N_q + 1, dtype=torch.long, device=device)
+            ptr_r[1:] = torch.cumsum(cnt_r, dim=0)
+            ptr_cpu = ptr_r.cpu().numpy()
+            Z_q64 = torch.zeros((N_q, K), dtype=torch.float64, device=device)
+            slab_nnz = 4_000_000
+            r0 = 0
+            while r0 < N_q:
+                p0 = int(ptr_cpu[r0])
+                r1 = min(N_q, int(np.searchsorted(ptr_cpu, p0 + slab_nnz, side="right")) - 1)
+                if r1 <= r0:
+                    r1 = r0 + 1
+                p1 = int(ptr_cpu[r1])
+                if p1 > p0:
+                    nb = r1 - r0
+                    rl_b = (rq_s[p0:p1].long() - r0)
+                    cl_b = cq_s[p0:p1].long()
+                    vq_b = vq_s[p0:p1]
+                    key_b = rl_b * G_v + cl_b
+                    if (p1 - p0) > 1 and bool((key_b[1:] <= key_b[:-1]).any().item()):
+                        ord_b = torch.argsort(key_b, stable=True)
+                        rl_b, cl_b, vq_b = rl_b[ord_b], cl_b[ord_b], vq_b[ord_b]
+                        del ord_b
+                    del key_b
+                    ts64 = (_asinh_pearson_delta(vq_b, L_qs[rl_b + r0] * p_glob[cl_b], inv_th) * w_g[cl_b]).double()
+                    crow = (ptr_r[r0 : r1 + 1] - p0).to(torch.int32)
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings("ignore", category=UserWarning)
+                        S_b = torch.sparse_csr_tensor(crow, cl_b.to(torch.int32), ts64, size=(nb, G_v), device=device)
+                    Z_q64[r0:r1] = torch.matmul(S_b, Vd)
+                    del rl_b, cl_b, vq_b, ts64, crow, S_b
+                r0 = r1
+            Z_q = Z_q64.float()
+            del Z_q64, cnt_r, ptr_r
 
     alpha = math.sqrt(th_med) / _ASINH_SCALE
     U_Lq, V_b = _eval_zero_offset_factors(L_qs, p_glob * inv_th, _ASINH_SCALE, alpha)

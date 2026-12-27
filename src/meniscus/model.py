@@ -25,7 +25,7 @@ from ._spectral import (
 from ._ambient import decontaminate_ambient_spike_slab_streamed, empties_from_profile, summarise_empties
 from ._doublet import score_doublets_nb_pu, gpu_batched_knn, build_ivf_index
 from ._alignment import fast_kmeans_anchors, batch_unique_safe_align, project_align_known_batches
-from ._denoising import denoise_adaptive_manifold_eb, denoise_adaptive_manifold_eb_iter
+from ._denoising import _cuda_deterministic_scope, denoise_adaptive_manifold_eb, denoise_adaptive_manifold_eb_iter
 
 
 def _row_fp_col_weights(n_vars: int) -> np.ndarray:
@@ -473,14 +473,7 @@ class Meniscus:
             If False on very large out-of-core runs, skips assembling full host CSR X_clean while
             still computing all latent, doublet, ambient_fraction, and dispersion outputs.
         """
-        _use_cuda_det = torch.cuda.is_available() and (self.device.type == "cuda")
-        if _use_cuda_det:
-            _prev_det = torch.are_deterministic_algorithms_enabled()
-            _prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
-            _prev_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.use_deterministic_algorithms(True, warn_only=True)
-        try:
+        with _cuda_deterministic_scope(self.device):
             return self._fit_transform_impl(
                 data,
                 batch_key=batch_key,
@@ -493,10 +486,6 @@ class Meniscus:
                 copy=copy,
                 materialize_clean=materialize_clean,
             )
-        finally:
-            if _use_cuda_det:
-                torch.use_deterministic_algorithms(_prev_det, warn_only=_prev_warn)
-                torch.backends.cuda.matmul.allow_tf32 = _prev_tf32
 
     def _fit_transform_impl(
         self,
@@ -920,6 +909,29 @@ class Meniscus:
         When ``unseen_batch=True``, skips reference batch-offset interpolation and does not
         subtract cohort mean, keeping single-cell-type queries safe from collapsing to zero.
         """
+        with _cuda_deterministic_scope(self.device):
+            return self._transform_impl(
+                data_new,
+                layer=layer,
+                unseen_batch=unseen_batch,
+                copy=copy,
+                sample_key=sample_key,
+                sample_idx=sample_idx,
+                batch_key=batch_key,
+                batch_idx=batch_idx,
+            )
+
+    def _transform_impl(
+        self,
+        data_new: Any,
+        layer: str | None = None,
+        unseen_batch: bool = False,
+        copy: bool = False,
+        sample_key: str | None = None,
+        sample_idx: Any | None = None,
+        batch_key: str | None = None,
+        batch_idx: Any | None = None,
+    ) -> Any:
         if not self.fitted_:
             raise RuntimeError("Meniscus instance is not fitted yet. Call fit_transform first.")
 
@@ -1352,18 +1364,19 @@ class Meniscus:
                 return sp.csr_matrix((N_d, N_d), dtype=np.float32), L_row.astype(np.float32)
             return mu_out
         amb_use = self._resolve_denoise_ambient_fraction(data, X_csr, Z, csr_fp=csr_fp)
-        return denoise_adaptive_manifold_eb(
-            X_csr,
-            Z_use,
-            self.theta_full_,
-            b_np,
-            self.device,
-            phi_b=phi_use,
-            return_sparse_operator=return_sparse_operator,
-            gene_indices=gene_indices,
-            chunk_rows=chunk_rows,
-            ambient_fraction=amb_use,
-        )
+        with _cuda_deterministic_scope(self.device):
+            return denoise_adaptive_manifold_eb(
+                X_csr,
+                Z_use,
+                self.theta_full_,
+                b_np,
+                self.device,
+                phi_b=phi_use,
+                return_sparse_operator=return_sparse_operator,
+                gene_indices=gene_indices,
+                chunk_rows=chunk_rows,
+                ambient_fraction=amb_use,
+            )
 
     def denoise_iter(
         self,

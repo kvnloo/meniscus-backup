@@ -113,10 +113,16 @@ def _blur(size: int, kernel: Tensor, replicate: bool = False) -> Tensor:
 
 
 def _likelihood(y: Tensor, step: Tensor, mean: Tensor, size: float | Tensor) -> Tensor:
-    """P(y | mean) for a sum of counts whose mean is only claimed up to a relative error of 1 / sqrt(size), relative to the highest value it could have if the mean were claimed as far as EXACT.  Exact enough in single precision.  ``step``: log(mean / y), read where y > 0 only."""
-    a = y / (size + y)
-    below = (size + y) * (torch.where(y > 0, a * step, 0.0) - torch.log1p(torch.where(y > 0, a * torch.expm1(step), mean / size)))
-    return torch.exp(below) * torch.sqrt((1 + y * EXACT ** 2) / (1 + y / size))          # the peak of such a law is 1 / sqrt(2 pi y (1 + y / size)) high
+    """P(y | mean) for a sum of counts whose mean is only claimed up to a relative error of 1 / sqrt(size), relative to the highest value it could have if the mean were claimed as far as EXACT.  Uses minority-class Bernoulli-KL parameterization (weight <= 0.5) so binary32 never cancels at atlas count scales."""
+    sz = size if torch.is_tensor(size) else y.new_tensor(size)
+    v = torch.minimum(y, sz)
+    step_fin = torch.isfinite(step)
+    step_s = torch.where(step_fin, step, torch.zeros_like(step))
+    z = torch.where(y > sz, -step_s, step_s)
+    q = v / (sz + y).clamp(min=1e-30)
+    term = torch.where(step_fin, v * z - (sz + y) * torch.log1p(q * torch.expm1(z)), torch.full_like(z, -math.inf))
+    below = torch.where(y > 0, term, -sz * torch.log1p(mean / sz))
+    return torch.exp(below) * torch.sqrt((1 + y * EXACT ** 2) / (1 + y / sz))          # the peak of such a law is 1 / sqrt(2 pi y (1 + y / size)) high
 
 
 def _claim(gain: float) -> float:
@@ -494,9 +500,11 @@ class _Levels:
                 self._kernels[key] = _blur(self.E, kernel, replicate=True)
         return self._kernels[key]
 
-    def _from(self, table: Tensor, where: Tensor, stray: float) -> Tensor:
+    def _from(self, table: Tensor, where: Tensor, stray: float, return_norm: bool = False):
         """Unnormalised upper-tail likelihood on the level grid, averaged over type-level scatter."""
-        return _read(_upper(table), where) @ self._filter(stray, table.dtype)
+        up = _upper(table)
+        res = _read(up, where) @ self._filter(stray, table.dtype)
+        return (res, up[..., 0]) if return_norm else res
 
     def rates(self, count: Tensor, n: Tensor, reference: Tensor) -> tuple[Tensor, ...]:
         """Likelihood of every rate [B, G, J] given the counts [B, G] of ``n`` droplets [B], and what ``tables`` needs besides."""
@@ -537,12 +545,7 @@ class _Levels:
         return torch.einsum("bkp,kpj->bkj", own, self.pieces)[torch.arange(len(kind), device=self.device)[:, None], kind]
 
     def seen(self, rate: Tensor, t: _Tables, kind: Tensor, silent: Tensor, own: Tensor, pace: Tensor, spread: Tensor, deviation: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        """What every type (or variant) says about every level [B, G, E], in parts [7, B, G, E] that add up over types (``together``); the chance that it makes the gene, judged by itself; and the density of own rates.
-
-        Three parts for types that can judge the gene alone: the log likelihood at the gene's present ``deviation`` [G, E], and
-        its slope and bend if that changes (for the t law a bound).  Four for types that cannot: log likelihood if nobody and
-        if everybody makes the gene, and slope and bend of the latter.
-        """
+        """What every type (or variant) says about every level [B, G, E], in parts [7, B, G, E] that add up over types (``together``); the chance that it makes the gene, judged by itself; and the density of own rates."""
         tell, p, density = (kind > 0)[..., None], torch.gather(silent, 1, kind)[..., None], self.density(own, kind)
         pace, square = pace.float()[:, None, None], spread.float()[:, None, None] ** 2
         left = t.exponent - t.slope * (pace + deviation)
@@ -553,9 +556,75 @@ class _Levels:
         low = t.level + torch.where(tell, torch.log(p), 0.0) + (far if t.grows else 0.0)
         high = torch.log(self._from(rate * density, t.where, t.stray).clamp(min=1e-30)) + torch.where(tell, torch.log1p(-p), 0.0) + far
         makes = torch.sigmoid(high - low)
-        weight = 1.0 if t.grows else makes                                     # in a level that is own RNA everything grows
+        weight = 1.0 if t.grows else makes
         alone = (low + torch.nn.functional.softplus(high - low), weight * pull, weight * bend)
         return torch.stack([torch.where(tell, v, 0.0) for v in alone] + [torch.where(tell, 0.0, v) for v in (low, high, pull, bend)]), makes, density
+
+    def seen_together_contracted(
+        self,
+        rate: Tensor,
+        t: _Tables,
+        kind: Tensor,
+        silent: Tensor,
+        own: Tensor,
+        pace: Tensor,
+        spread: Tensor,
+        deviation: Tensor,
+        rest: Tensor,
+        nobody: float,
+        common: Tensor,
+        V: int,
+        keep: bool = False,
+    ) -> tuple[Tensor | None, Tensor, Tensor, Tensor]:
+        """Contracted pure-PyTorch peer-sum evaluation for _by_type without replicating [7, T*V, G, E] peer buffers."""
+        assert not t.grows, "seen_together_contracted requires t.grows == False"
+        T = rest.shape[1]
+        tell = (kind > 0)[..., None]
+        p = torch.gather(silent, 1, kind)[..., None]
+        density = self.density(own, kind)
+        pace_f, square = pace.float()[:, None, None], spread.float()[:, None, None] ** 2
+        left = t.exponent - t.slope * (pace_f + deviation)
+        z = left ** 2 / (t.error + square)
+        far = -(TAIL + 1) / 2 * torch.log1p(z / TAIL) - 0.5 * torch.log1p(square / t.error)
+        bend = (TAIL + 1) / (TAIL + z) * t.slope / (t.error + square)
+        pull, bend = bend * left, bend * t.slope
+        low = t.level + torch.where(tell, torch.log(p), 0.0)
+        from_val, norm2d = self._from(rate * density, t.where, t.stray, return_norm=True)
+        high = torch.log(from_val.clamp(min=1e-30)) + torch.where(tell, torch.log1p(-p), 0.0) + far
+        makes = torch.sigmoid(high - low)
+        alone0 = low + torch.nn.functional.softplus(high - low)
+        G_s, E_s = low.shape[1], low.shape[2]
+        tell_v = tell.view(T, V, G_s, 1)
+        r_v = rest.unsqueeze(2)
+        base_tot = r_v[0] + torch.where(tell_v, alone0.view(T, V, G_s, E_s), 0.0)
+        pull_tot = r_v[1] + torch.where(tell_v, (makes * pull).view(T, V, G_s, E_s), 0.0)
+        bend_tot = r_v[2] + torch.where(tell_v, (makes * bend).view(T, V, G_s, E_s), 0.0)
+        low_tot = r_v[3] + torch.where(tell_v, 0.0, low.view(T, V, G_s, E_s)) + math.log(nobody)
+        high_tot = r_v[4] + torch.where(tell_v, 0.0, high.view(T, V, G_s, E_s)) + math.log(1 - nobody)
+        pull_e = r_v[5] + torch.where(tell_v, 0.0, pull.view(T, V, G_s, E_s))
+        bend_e = r_v[6] + torch.where(tell_v, 0.0, bend.view(T, V, G_s, E_s))
+        c2 = common.float() ** 2
+        every = torch.sigmoid(high_tot - low_tot)
+        p_all = pull_tot + every * pull_e
+        b_all = bend_tot + every * bend_e
+        held = (TAIL + 1) / (TAIL * c2 + deviation ** 2)
+        doubt = 1 / (b_all + held)
+        move = doubt * (p_all - held * deviation)
+        seen = (
+            base_tot
+            + low_tot
+            + torch.nn.functional.softplus(high_tot - low_tot)
+            + move * (p_all - 0.5 * move * b_all)
+            - (TAIL + 1) / 2 * torch.log1p((deviation + move) ** 2 / (c2 * TAIL))
+            - 0.5 * torch.log1p(c2 * b_all)
+        ).view(T * V, G_s, E_s)
+        made_prob = torch.where(tell, makes, every.view(T * V, G_s, E_s))
+        mine = (
+            torch.stack([torch.where(tell, v, 0.0) for v in (alone0, makes * pull, makes * bend)] + [torch.where(tell, 0.0, v) for v in (low, high, pull, bend)])
+            if keep
+            else None
+        )
+        return mine, made_prob, norm2d, seen
 
     @staticmethod
     def together(parts: Tensor, nobody: float, common: Tensor, deviation: Tensor, grows: bool) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -589,12 +658,25 @@ class _Levels:
         width, genes = EVEN
         return -0.5 * ((pace - together) / PACE_SPREAD) ** 2 - genes * (torch.log(spread / width) + 0.5 * ((width / spread) ** 2 - 1))
 
-    def count(self, rate: Tensor, density: Tensor, made: Tensor, kind: Tensor) -> Tensor:
+    def count(
+        self,
+        rate: Tensor,
+        density: Tensor | None,
+        made: Tensor,
+        kind: Tensor,
+        norm: Tensor | None = None,
+        of: Tensor | None = None,
+        of_sum: Tensor | None = None,
+    ) -> Tensor:
         """Of the genes of every kind [B, kinds, 2 + pieces]: how many there are, how many of them the type makes, and how these speak for the pieces of the density of own rates."""
-        of = torch.nn.functional.one_hot(kind, len(self.pieces)).to(rate.dtype)
-        r = rate / (rate * density).sum(-1, keepdim=True).clamp(min=1e-30) * made[..., None]
+        if of is None:
+            of = torch.nn.functional.one_hot(kind, len(self.pieces)).to(rate.dtype)
+        if of_sum is None:
+            of_sum = of.sum(1)[..., None]
+        denom = (norm[..., None] if norm is not None else (rate * density).sum(-1, keepdim=True)).clamp(min=1e-30)
+        r = rate * (made[..., None] / denom)
         speak = torch.einsum("bkj,kpj->bkp", torch.einsum("bgk,bgj->bkj", of, r), self.pieces)
-        return torch.cat([of.sum(1)[..., None], (of * made[..., None]).sum(1)[..., None], speak], 2)
+        return torch.cat([of_sum, (of * made[..., None]).sum(1)[..., None], speak], 2)
 
     @staticmethod
     def update(own: Tensor, count: Tensor) -> tuple[Tensor, Tensor]:
@@ -690,18 +772,22 @@ class _Levels:
         copied = torch.full((len(kind), 1), 0.9 if parent is not None else 0.0, device=self.device)
         s = (torch.exp(t.level) * q).sum(-1)
         grown = torch.exp(self.strays(t.exponent - t.slope * (pace.float()[:, None, None] + deviation.float()[:, None]), t.error + t.slope ** 2 * doubt.float()[:, None], spread.float()[:, None, None]))
+        of_j = torch.nn.functional.one_hot(kind, K).to(rate.dtype)
+        of_j_sum = of_j.sum(1)[..., None]
+        k_pos = kind > 0
         for it in range(rounds + 1):
             density = self.density(own, kind)
             table = rate * density
-            made = self._from(table, t.where, t.stray).clamp(min=1e-30)
+            made_raw, norm2d = self._from(table, t.where, t.stray, return_norm=True)
+            made = made_raw.clamp(min=1e-30)
             o = (made * grown * q).sum(-1)
-            alone = torch.where(kind > 0, torch.gather(silent, 1, kind), nobody)
+            alone = torch.where(k_pos, torch.gather(silent, 1, kind), nobody)
             prior = (alone if parent is None else copied * parent + (1 - copied) * alone).clamp(0, 1)
             total = (prior * s + (1 - prior) * o).clamp(min=1e-30)
             p = prior * s / total
             if it == rounds:
                 break
-            silent, own = self.update(own, self.count(rate, density, 1 - p, kind))
+            silent, own = self.update(own, self.count(rate, None, 1 - p, kind, norm=norm2d, of=of_j, of_sum=of_j_sum))
             if parent is not None:
                 copied = (copied * (parent * s + (1 - parent) * o) / total).mean(1, keepdim=True).clamp(0.01, 0.99)
         part = self._from(table * torch.exp(-self.x), t.where, t.stray) * torch.exp(self.first + STEP * t.where) / made
@@ -931,36 +1017,41 @@ class _Search:
         law, found = levels._law(state.load, state.agree, self.spectra, kind.shape[1]), []
         parts = levels.seen(self.rates[0], self._tables(load, model), kind, silent, own, state.pace, state.spread, state.deviation)[0]
 
-        def attempt(types: Tensor, variants: np.ndarray, s: Tensor, o: Tensor, rounds: int) -> tuple:
-            """How good the shares ``variants`` [types, V] are after so many rounds of fitting from one state, and for every type the best one, its state, and what it says.  They are only compared with each other: a state that was fitted longer is always the better one."""
+        def attempt(types: Tensor, variants: np.ndarray, s: Tensor, o: Tensor, rounds: int, keep: bool = False) -> tuple:
+            """How good the shares ``variants`` [types, V] are after so many rounds of fitting from one state."""
             V = variants.shape[1]
             of = types.repeat_interleave(V)
-            rest, k, rates, s, o = parts.sum(1, keepdim=True) - parts[:, of], kind[of], tuple(v[of] for v in self.rates), s.repeat_interleave(V, 0), o.repeat_interleave(V, 0)
+            rest = parts.sum(1, keepdim=True) - parts[:, types]
+            k, rates, s, o = kind[of], tuple(v[of] for v in self.rates), s.repeat_interleave(V, 0), o.repeat_interleave(V, 0)
             t = levels.tables(rates, model["stray"], _Growth(*(v[of] for v in growth)), self._more(of, torch.as_tensor(variants.ravel(), device=of.device)), self.vague[self.g])
+            pace_of, spread_of = state.pace[of], state.spread[of]
+            of_k = torch.nn.functional.one_hot(k, len(levels.pieces)).to(rates[0].dtype)
+            of_k_sum = of_k.sum(1)[..., None]
             for it in range(rounds + 1):
-                mine, makes, density = levels.seen(rates[0], t, k, s, o, state.pace[of], state.spread[of], state.deviation)
-                seen, every, *_ = levels.together(rest + mine, state.nobody, state.common, state.deviation, False)
+                mine, made_prob, norm2d, seen = levels.seen_together_contracted(
+                    rates[0], t, k, s, o, pace_of, spread_of, state.deviation, rest, state.nobody, state.common, V, keep=(keep and it == rounds)
+                )
                 if it < rounds:
-                    made = (torch.where((k > 0)[..., None], makes, every) * torch.softmax(law + seen, -1)).sum(-1)
-                    s, o = levels.update(o, levels.count(rates[0], density, made, k))
+                    made = (made_prob * torch.softmax(law + seen, -1)).sum(-1)
+                    s, o = levels.update(o, levels.count(rates[0], None, made, k, norm=norm2d, of=of_k, of_sum=of_k_sum))
             fits = torch.logsumexp(law + seen, -1).double().sum(-1).reshape(-1, V).cpu().numpy()
             prior = np.stack([_shares_law(shares, i)[v] for i, v in zip(types.tolist(), variants)])
             best = np.arange(len(fits)) * V + np.argmax(fits + prior, 1)
             at = torch.as_tensor(best, device=of.device)
-            return fits, variants.ravel()[best], s[at], o[at], mine[:, at]
+            return fits, variants.ravel()[best], s[at], o[at], (mine[:, at] if keep and mine is not None else None)
 
         for types in torch.arange(len(shares), device=kind.device).split(1 if curves else TOGETHER):
             i, s, o = types.cpu().numpy(), silent[types], own[types]
-            open_ = torch.full_like(s, 0.5), 0.5 * o + 0.5 / o.shape[2]        # neither for silence nor against it: a type that is thought to make all genes would never find out that it makes none
+            open_ = torch.full_like(s, 0.5), 0.5 * o + 0.5 / o.shape[2]
             if curves:
-                found.append(attempt(types, np.arange(K)[None], *open_, 8)[0][0])
+                found.append(attempt(types, np.arange(K)[None], *open_, 8, False)[0][0])
                 continue
             if wide:
-                _, share, s_, o_, _ = attempt(types, np.tile(sorted({*COARSE, *shares.tolist()}), (len(i), 1)), *open_, 5)
+                _, share, s_, o_, _ = attempt(types, np.tile(sorted({*COARSE, *shares.tolist()}), (len(i), 1)), *open_, 5, False)
                 moved = torch.as_tensor(share != shares[i], device=types.device)[:, None]
                 shares[i], s, o = share, torch.where(moved, s_, s), torch.where(moved[..., None], o_, o)
             near = np.clip(shares[i][:, None] + np.array([[0, -1, 1]]), 0, K - 1)
-            _, shares[i], silent[types], own[types], parts[:, types] = attempt(types, near, s, o, 3)
+            _, shares[i], silent[types], own[types], parts[:, types] = attempt(types, near, s, o, 3, True)
         return np.stack(found) if curves else model | dict(foreign=shares.tolist(), state=state._replace(silent=silent, own=own))
 
     def _load(self, model: dict) -> float:
@@ -1189,35 +1280,67 @@ def _merge_from_counts_matrix(Y_mg_f64: torch.Tensor, state_idx: torch.Tensor, M
         jsd_null = (df + 3.0 * math.sqrt(2.0 * df)) * harm
         return d if d < (jsd_null + 0.025) else float("inf")
 
-    # Precompute symmetric (n_g, n_g) pairwise excess JSD once -> O(M^2 * G) total!
-    ex_mat = np.full((n_g, n_g), np.inf, dtype=np.float64)
-    for i in range(n_g):
-        for j in range(i + 1, n_g):
-            v = excess_jsd(g_counts[i], g_counts[j])
-            ex_mat[i, j] = v
-            ex_mat[j, i] = v
+    # Certified single-GEMM Hellinger lower bound JSD(p, q) >= log(2) * (1 - <sqrt(p), sqrt(q)>)
+    # with exact binary64 forward-error envelope: evaluates exact JSD lazily ONLY for candidate pairs
+    # that could win the minimum or touch a merge threshold (exact identical merges & tie-breaking).
+    g_len = Y_sub.shape[1]
+    C = np.stack(g_counts, axis=0)
+    L_arr = C.sum(axis=1)
+    P_arr = (C + 1e-6) / (L_arr[:, None] + 1e-6 * g_len)
+    R_arr = np.sqrt(P_arr)
+    f64 = np.finfo(np.float64)
+    cost = (g_len + f64.nmant + 1) * f64.eps
+    delta_env = 2.0 * (1.0 + math.log(2.0) + 1.0 / math.e) * cost / (1.0 - cost)
+    max_df = max(float(g_len) - 1.0, 1.0)
+    max_coeff = (max_df + 3.0 * math.sqrt(2.0 * max_df)) / 8.0
+
+    lb_mat = math.log(2.0) * np.maximum(0.0, 1.0 - (R_arr @ R_arr.T)) - delta_env
+    np.fill_diagonal(lb_mat, np.inf)
+    ex_mat = lb_mat.copy()
+    exact_flag = np.zeros((n_g, n_g), dtype=bool)
+    np.fill_diagonal(exact_flag, True)
+    inv_L = 1.0 / np.maximum(L_arr, 1.0)
+    max_cut = max_coeff * (inv_L[:, None] + inv_L[None, :]) + 0.025
+    impossible = lb_mat >= max_cut
+    ex_mat[impossible] = np.inf
+    exact_flag[impossible] = True
 
     alive = np.ones(n_g, dtype=bool)
     n_alive = n_g
     while n_alive > 1:
-        flat_idx = int(np.argmin(ex_mat))
-        i, j = divmod(flat_idx, n_g)
-        best_ex = float(ex_mat[i, j])
-        if (not math.isfinite(best_ex)) or not (alive[i] and alive[j]) or i == j:
+        while True:
+            flat_idx = int(np.argmin(ex_mat))
+            i, j = divmod(flat_idx, n_g)
+            best_ex = float(ex_mat[i, j])
+            if (not math.isfinite(best_ex)) or not (alive[i] and alive[j]) or i == j:
+                best_ex = float("inf")
+                break
+            if exact_flag[i, j]:
+                break
+            v = excess_jsd(C[i], C[j])
+            ex_mat[i, j] = ex_mat[j, i] = v
+            exact_flag[i, j] = exact_flag[j, i] = True
+        if not math.isfinite(best_ex):
             break
         if i > j:
             i, j = j, i
         groups[i] = groups[i] + groups[j]
-        g_counts[i] = g_counts[i] + g_counts[j]
+        C[i] = C[i] + C[j]
+        L_arr[i] = float(C[i].sum())
+        P_arr[i] = (C[i] + 1e-6) / (L_arr[i] + 1e-6 * g_len)
+        R_arr[i] = np.sqrt(P_arr[i])
+        inv_L[i] = 1.0 / max(L_arr[i], 1.0)
         alive[j] = False
         n_alive -= 1
-        ex_mat[j, :] = np.inf
-        ex_mat[:, j] = np.inf
-        for k in range(n_g):
-            if alive[k] and k != i:
-                v = excess_jsd(g_counts[i], g_counts[k])
-                ex_mat[i, k] = v
-                ex_mat[k, i] = v
+        ex_mat[j, :] = ex_mat[:, j] = np.inf
+        exact_flag[j, :] = exact_flag[:, j] = True
+        lb_row = math.log(2.0) * np.maximum(0.0, 1.0 - (R_arr @ R_arr[i])) - delta_env
+        cut_row = max_coeff * (inv_L[i] + inv_L) + 0.025
+        imp_row = (~alive) | (lb_row >= cut_row)
+        imp_row[i] = True
+        lb_row[imp_row] = np.inf
+        ex_mat[i, :] = ex_mat[:, i] = lb_row
+        exact_flag[i, :] = exact_flag[:, i] = imp_row
 
     map_arr = np.zeros(M, dtype=np.int64)
     new_id = 0

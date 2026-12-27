@@ -119,6 +119,9 @@ class RowBlockMatrix:
 
         # Precompute per-row nnz and block boundaries when CSR is in memory
         self._cached_single: tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._packed: tuple[np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._packed_enabled: bool = False
+        self._row_cut: np.ndarray | None = None
         if self._is_csr:
             self._indptr = source.indptr
             self._indices = source.indices
@@ -143,6 +146,20 @@ class RowBlockMatrix:
                 s0 = e0
             if len(self._blocks) == 0:
                 self._blocks = [(0, 0)]
+            if (
+                self.device.type == "cuda"
+                and self.n_obs > 0
+                and 0 <= self.total_nnz < (1 << 31)
+                and len(self._blocks) >= 2
+            ):
+                scratch = 48 * self.max_block_nnz
+                reclaim = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
+                free_mem = torch.cuda.mem_get_info(self.device)[0] + reclaim
+                need_bytes = 8 * (self.total_nnz + self.n_obs + 1)
+                if need_bytes <= min(scratch // 2, free_mem - scratch):
+                    self._row_cut = np.r_[0, np.cumsum(self._row_nnz, dtype=np.int64)]
+                    self._packed_enabled = True
+                    self._load_packed()
         else:
             # Backed HDF5 / AnnData dataset: stream fixed row chunks
             self.total_nnz = -1
@@ -228,8 +245,109 @@ class RowBlockMatrix:
             torch.as_tensor(vals, dtype=torch.float32, device=self.device),
         )
 
+    def _load_packed(self) -> None:
+        """Load ordered active-gene CSR once onto CUDA as compact (ptr_i64, col_i32, val_f32)."""
+        if self._packed is not None or not self._packed_enabled:
+            return
+        dev = self.device
+        n = self.n_obs
+        size = max(self.total_nnz, 0)
+        ptr = np.zeros(n + 1, dtype=np.int64)
+        col_t = torch.empty(size, device=dev, dtype=torch.int32)
+        val_t = torch.empty(size, device=dev, dtype=torch.float32)
+        for r0, r1 in self._blocks:
+            if r1 <= r0:
+                continue
+            sub = self._extract_row_slice_csr(r0, r1)
+            p = int(ptr[r0])
+            end = p + int(sub.nnz)
+            ptr[r0 + 1 : r1 + 1] = sub.indptr[1:].astype(np.int64) + p
+            if sub.nnz > 0:
+                col_t[p:end].copy_(torch.as_tensor(sub.indices, dtype=torch.int32))
+                val_t[p:end].copy_(torch.as_tensor(sub.data, dtype=torch.float32))
+            del sub
+        nnz_act = int(ptr[-1])
+        ptr_t = torch.as_tensor(ptr, dtype=torch.long, device=dev)
+        self._packed = (ptr, ptr_t, col_t[:nnz_act], val_t[:nnz_act])
+
+    def _packed_slice(self, r0: int, r1: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        self._load_packed()
+        assert self._packed is not None
+        ptr, ptr_t, col_t, val_t = self._packed
+        p0, p1 = int(ptr[r0]), int(ptr[r1])
+        return ptr_t[r0 : r1 + 1] - p0, col_t[p0:p1], val_t[p0:p1]
+
+    def _packed_coo(self, r0: int, r1: int) -> tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor]:
+        indptr, col_t, val_t = self._packed_slice(r0, r1)
+        if col_t.numel() == 0:
+            row_t = torch.empty(0, dtype=torch.int32, device=self.device)
+        else:
+            row_t = torch.repeat_interleave(
+                torch.arange(r1 - r0, dtype=torch.int32, device=self.device),
+                indptr[1:] - indptr[:-1],
+                output_size=int(col_t.numel()),
+            )
+        return r0, r1, row_t, col_t, val_t
+
+    def sample_csr_device(self, start: int, end: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Return zero-copy device CSR (indptr_i64, col_i32, val_f32) for [start:end) when GPU-resident, else None."""
+        if end <= start or self.n_obs <= 0:
+            return (
+                torch.zeros(max(end - start, 0) + 1, dtype=torch.long, device=self.device),
+                torch.empty(0, dtype=torch.int32, device=self.device),
+                torch.empty(0, dtype=torch.float32, device=self.device),
+            )
+        if self._packed_enabled:
+            p, x, v = self._packed_slice(start, end)
+            if v.numel() > 0:
+                ok = v != 0
+                if not bool(ok.all().item()):
+                    pref = torch.empty(int(v.numel()) + 1, device=v.device, dtype=torch.long)
+                    pref[0] = 0
+                    torch.cumsum(ok.to(torch.long), dim=0, out=pref[1:])
+                    p = pref[p]
+                    x = x[ok]
+                    v = v[ok]
+            return p, x, v
+        if len(self._blocks) == 1 and 0 <= self.total_nnz < (1 << 31):
+            if self._cached_single is None:
+                for _ in self.iter_blocks():
+                    pass
+            if self._cached_single is None:
+                return (
+                    torch.zeros(end - start + 1, dtype=torch.long, device=self.device),
+                    torch.empty(0, dtype=torch.int32, device=self.device),
+                    torch.empty(0, dtype=torch.float32, device=self.device),
+                )
+            _, _, rl, cl, vl = self._cached_single
+            if rl.numel() == 0:
+                return (
+                    torch.zeros(end - start + 1, dtype=torch.long, device=self.device),
+                    torch.empty(0, dtype=torch.int32, device=self.device),
+                    torch.empty(0, dtype=torch.float32, device=self.device),
+                )
+            p0 = int(torch.searchsorted(rl, start, side="left").item())
+            p1 = int(torch.searchsorted(rl, end, side="left").item())
+            r_sub = rl[p0:p1] - int(start)
+            c_sub = cl[p0:p1]
+            v_sub = vl[p0:p1]
+            if v_sub.numel() > 0:
+                ok = v_sub != 0
+                if not bool(ok.all().item()):
+                    r_sub = r_sub[ok]
+                    c_sub = c_sub[ok]
+                    v_sub = v_sub[ok]
+            indptr = torch.searchsorted(r_sub, torch.arange(end - start + 1, device=self.device, dtype=r_sub.dtype)).long()
+            return indptr, c_sub, v_sub
+        return None
+
     def iter_blocks(self) -> Iterator[tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor]]:
         """Yield (r0, r1, row_loc_i32, col_i32, val_f32) on self.device for every shard."""
+        if self._packed_enabled:
+            for r0, r1 in self._blocks:
+                if r1 > r0:
+                    yield self._packed_coo(r0, r1)
+            return
         if len(self._blocks) == 1 and self._cached_single is not None:
             yield self._cached_single
             return
@@ -246,12 +364,21 @@ class RowBlockMatrix:
         """Yield device shards covering ONLY contiguous row range [start, end) — O(nnz_range)!"""
         if end <= start:
             return
+        if self._packed_enabled and self._row_cut is not None:
+            s0 = start
+            while s0 < end:
+                e0 = min(end, int(self._row_cut.searchsorted(self._row_cut[s0] + self.max_block_nnz, side="right")) - 1)
+                e0 += int(e0 < end and self._row_cut[e0] == self._row_cut[s0])
+                if e0 <= s0:
+                    e0 = min(end, s0 + 1)
+                yield self._packed_coo(s0, e0)
+                s0 = e0
+            return
         if len(self._blocks) == 1 and self._cached_single is not None:
             r0, r1, rl, cl, vl = self._cached_single
             if start == r0 and end == r1:
                 yield r0, r1, rl, cl, vl
                 return
-            # Fast binary search on sorted row_loc_i32!
             p0 = int(torch.searchsorted(rl, start, side="left").item())
             p1 = int(torch.searchsorted(rl, end, side="left").item())
             yield start, end, rl[p0:p1] - int(start), cl[p0:p1], vl[p0:p1]
@@ -306,3 +433,5 @@ class RowBlockMatrix:
 
     def clear_cache(self) -> None:
         self._cached_single = None
+        self._packed = None
+        self._packed_enabled = False

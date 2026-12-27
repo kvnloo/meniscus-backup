@@ -7,6 +7,43 @@ from typing import Iterator
 import numpy as np
 import scipy.sparse as sp
 import torch
+import os
+from contextlib import contextmanager
+
+
+def _torch_version_ge(major: int, minor: int) -> bool:
+    parts = torch.__version__.split("+")[0].split(".")
+    try:
+        return (int(parts[0]), int(parts[1])) >= (major, minor)
+    except (IndexError, ValueError):
+        return False
+
+
+@contextmanager
+def _cuda_deterministic_scope(device: torch.device):
+    """Scope deterministic CUDA algorithms & disable TF32 strictly on CUDA; no-op on CPU.
+
+    On PyTorch < 2.9 without CUBLAS_WORKSPACE_CONFIG set, disables TF32 without toggling
+    global use_deterministic_algorithms so cuBLAS does not spam warnings or stall kernels.
+    """
+    use_cuda = torch.cuda.is_available() and (device.type == "cuda")
+    if not use_cuda:
+        yield
+        return
+    enable_det = _torch_version_ge(2, 9) or bool(os.environ.get("CUBLAS_WORKSPACE_CONFIG"))
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    prev_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    if enable_det:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        yield
+    finally:
+        if enable_det:
+            torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
 
 from ._doublet import gpu_batched_knn
 
@@ -264,7 +301,8 @@ def denoise_adaptive_manifold_eb_gene_iter(
             yield g0, g1, (L_safe[:, None] * p_g[None, :] * phi_cell[:, None]).astype(np.float32)
         return
 
-    P_1, _ = _build_loo_transition_operator(Z_emb, device)
+    with _cuda_deterministic_scope(device):
+        P_1, _ = _build_loo_transition_operator(Z_emb, device)
     B_sp, C_sp, d = _build_reversible_factors(P_1, L_safe, ambient_fraction=ambient_fraction)
     col_nnz = np.diff(X_sub_csc.indptr)
     use_gpu = (device.type == "cuda") and (B_sp.nnz < (1 << 31)) and (C_sp.nnz < (1 << 31))
@@ -284,16 +322,18 @@ def denoise_adaptive_manifold_eb_gene_iter(
             nz_loc = np.flatnonzero(blk_nnz > 0)
             if nz_loc.size < (g1 - g0):
                 mu_c = np.zeros((N, g1 - g0), dtype=np.float32)
-                Xg = torch.as_tensor(X_sub_csc[:, g0 + nz_loc].toarray(), dtype=torch.float64, device=device)
-                KX = torch.matmul(B_t, torch.matmul(C_t, Xg)).clamp(min=0.0)
-                w_g = _solve_lomo_2src_weights_torch(Xg, KX, d_col_t, ones_row)
-                mu_c[:, nz_loc] = ((w_g[None, :] * KX + (1.0 - w_g[None, :]) * Xg) * phi_t).detach().cpu().numpy().astype(np.float32)
+                with _cuda_deterministic_scope(device):
+                    Xg = torch.as_tensor(X_sub_csc[:, g0 + nz_loc].toarray(), dtype=torch.float64, device=device)
+                    KX = torch.matmul(B_t, torch.matmul(C_t, Xg)).clamp(min=0.0)
+                    w_g = _solve_lomo_2src_weights_torch(Xg, KX, d_col_t, ones_row)
+                    mu_c[:, nz_loc] = ((w_g[None, :] * KX + (1.0 - w_g[None, :]) * Xg) * phi_t).detach().cpu().numpy().astype(np.float32)
                 yield g0, g1, mu_c
             else:
-                Xg = torch.as_tensor(X_sub_csc[:, g0:g1].toarray(), dtype=torch.float64, device=device)
-                KX = torch.matmul(B_t, torch.matmul(C_t, Xg)).clamp(min=0.0)
-                w_g = _solve_lomo_2src_weights_torch(Xg, KX, d_col_t, ones_row)
-                mu_c = ((w_g[None, :] * KX + (1.0 - w_g[None, :]) * Xg) * phi_t).detach().cpu().numpy().astype(np.float32)
+                with _cuda_deterministic_scope(device):
+                    Xg = torch.as_tensor(X_sub_csc[:, g0:g1].toarray(), dtype=torch.float64, device=device)
+                    KX = torch.matmul(B_t, torch.matmul(C_t, Xg)).clamp(min=0.0)
+                    w_g = _solve_lomo_2src_weights_torch(Xg, KX, d_col_t, ones_row)
+                    mu_c = ((w_g[None, :] * KX + (1.0 - w_g[None, :]) * Xg) * phi_t).detach().cpu().numpy().astype(np.float32)
                 yield g0, g1, mu_c
     else:
         d_col = d[:, None]
@@ -375,10 +415,12 @@ def denoise_adaptive_manifold_eb_iter(
             yield s0, e0, (L_safe[s0:e0, None] * p_g[None, :] * phi_cell[s0:e0, None]).astype(np.float32)
         return
 
-    P_1, _ = _build_loo_transition_operator(Z_emb, device)
+    with _cuda_deterministic_scope(device):
+        P_1, _ = _build_loo_transition_operator(Z_emb, device)
     B_sp, C_sp, d = _build_reversible_factors(P_1, L_safe, ambient_fraction=ambient_fraction)
     cg = max(16, min(4096, int(8_000_000 // max(N, 1))))
-    w_all = _compute_lomo_weights_streamed(X_sub_csr.tocsc(), B_sp, C_sp, d, device, chunk_genes=cg)
+    with _cuda_deterministic_scope(device):
+        w_all = _compute_lomo_weights_streamed(X_sub_csr.tocsc(), B_sp, C_sp, d, device, chunk_genes=cg)
     X_sub_f64 = X_sub_csr.astype(np.float64)
     w_row = w_all[None, :]
     omw_row = 1.0 - w_row
@@ -441,30 +483,32 @@ def denoise_adaptive_manifold_eb(
     mu_eb = np.zeros((N, G_out), dtype=np.float32)
     if nz_g.size == 0:
         return mu_eb
-    P_1, _ = _build_loo_transition_operator(Z_emb, device)
+    with _cuda_deterministic_scope(device):
+        P_1, _ = _build_loo_transition_operator(Z_emb, device)
     B_sp, C_sp, d = _build_reversible_factors(P_1, L_safe, ambient_fraction=ambient_fraction)
     chunk_genes = max(16, min(4096, int(8_000_000 // max(N, 1))))
     use_gpu = (device.type == "cuda") and (B_sp.nnz < (1 << 31)) and (C_sp.nnz < (1 << 31))
     all_nz = (nz_g.size == G_out)
     if use_gpu:
-        B_t = _to_device_csr64(B_sp, device)
-        C_t = _to_device_csr64(C_sp, device)
-        d_col_t = torch.as_tensor(d, dtype=torch.float64, device=device)[:, None]
-        phi_t = torch.as_tensor(phi_cell, dtype=torch.float64, device=device)[:, None]
-        ones_row = torch.ones((1, N), dtype=torch.float64, device=device)
-        for p0 in range(0, nz_g.size, chunk_genes):
-            p1 = min(int(nz_g.size), p0 + chunk_genes)
-            if all_nz:
-                Xg = torch.as_tensor(X_sub_csc[:, p0:p1].toarray(), dtype=torch.float64, device=device)
-                KX = torch.matmul(B_t, torch.matmul(C_t, Xg)).clamp(min=0.0)
-                w_g = _solve_lomo_2src_weights_torch(Xg, KX, d_col_t, ones_row)
-                mu_eb[:, p0:p1] = ((w_g[None, :] * KX + (1.0 - w_g[None, :]) * Xg) * phi_t).detach().cpu().numpy().astype(np.float32)
-            else:
-                g_sel = nz_g[p0:p1]
-                Xg = torch.as_tensor(X_sub_csc[:, g_sel].toarray(), dtype=torch.float64, device=device)
-                KX = torch.matmul(B_t, torch.matmul(C_t, Xg)).clamp(min=0.0)
-                w_g = _solve_lomo_2src_weights_torch(Xg, KX, d_col_t, ones_row)
-                mu_eb[:, g_sel] = ((w_g[None, :] * KX + (1.0 - w_g[None, :]) * Xg) * phi_t).detach().cpu().numpy().astype(np.float32)
+        with _cuda_deterministic_scope(device):
+            B_t = _to_device_csr64(B_sp, device)
+            C_t = _to_device_csr64(C_sp, device)
+            d_col_t = torch.as_tensor(d, dtype=torch.float64, device=device)[:, None]
+            phi_t = torch.as_tensor(phi_cell, dtype=torch.float64, device=device)[:, None]
+            ones_row = torch.ones((1, N), dtype=torch.float64, device=device)
+            for p0 in range(0, nz_g.size, chunk_genes):
+                p1 = min(int(nz_g.size), p0 + chunk_genes)
+                if all_nz:
+                    Xg = torch.as_tensor(X_sub_csc[:, p0:p1].toarray(), dtype=torch.float64, device=device)
+                    KX = torch.matmul(B_t, torch.matmul(C_t, Xg)).clamp(min=0.0)
+                    w_g = _solve_lomo_2src_weights_torch(Xg, KX, d_col_t, ones_row)
+                    mu_eb[:, p0:p1] = ((w_g[None, :] * KX + (1.0 - w_g[None, :]) * Xg) * phi_t).detach().cpu().numpy().astype(np.float32)
+                else:
+                    g_sel = nz_g[p0:p1]
+                    Xg = torch.as_tensor(X_sub_csc[:, g_sel].toarray(), dtype=torch.float64, device=device)
+                    KX = torch.matmul(B_t, torch.matmul(C_t, Xg)).clamp(min=0.0)
+                    w_g = _solve_lomo_2src_weights_torch(Xg, KX, d_col_t, ones_row)
+                    mu_eb[:, g_sel] = ((w_g[None, :] * KX + (1.0 - w_g[None, :]) * Xg) * phi_t).detach().cpu().numpy().astype(np.float32)
     else:
         d_col = d[:, None]
         for p0 in range(0, nz_g.size, chunk_genes):

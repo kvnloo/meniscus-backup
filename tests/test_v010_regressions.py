@@ -105,7 +105,7 @@ def test_cpu_fit_does_not_mutate_global_determinism():
 
 def test_version_v010():
     import meniscus
-    assert meniscus.__version__ == "0.10.0"
+    assert tuple(int(x) for x in meniscus.__version__.split(".")[:2]) >= (0, 10)
 
 
 def test_blur_small_grid_replicate_and_zero_soup_nulls():

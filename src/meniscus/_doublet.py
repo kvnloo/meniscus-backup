@@ -13,6 +13,11 @@ from ._matrix import RowBlockMatrix, safe_multinomial
 from ._spectral import project_anscombe_nb_frozen, _build_int32_csr_forward
 
 
+def _row_median(x: torch.Tensor) -> torch.Tensor:
+    """Exact deterministic lower median along dim=1 (avoids non-deterministic CUDA median-with-indices)."""
+    return torch.sort(x, dim=1).values[:, (x.shape[1] - 1) // 2]
+
+
 def _gpu_batched_knn_exact(
     X_query: torch.Tensor,
     X_ref: torch.Tensor,
@@ -35,13 +40,15 @@ def _gpu_batched_knn_exact(
         e0 = min(Nq, s0 + eff_batch)
         q = X_query[s0:e0]
         q_norm2 = (q**2).sum(dim=1, keepdim=True)
-        d2 = (q_norm2 + ref_norm2 - 2.0 * (q @ ref_T)).clamp(min=0.0)
-        if self_ref_pos is not None:
+        d2 = q_norm2 + ref_norm2
+        d2.addmm_(q, ref_T, alpha=-2.0)
+        d2.clamp_(min=0.0)
+        if self_ref_pos is not None and Nr > 0:
             pos = self_ref_pos[s0:e0]
-            valid = (pos >= 0) & (pos < Nr)
-            if valid.any():
-                local_rows = torch.nonzero(valid, as_tuple=False).squeeze(-1)
-                d2[local_rows, pos[valid]] = float("inf")
+            pos_c = pos.clamp(0, Nr - 1)[:, None]
+            cur = d2.gather(1, pos_c)
+            valid = ((pos >= 0) & (pos < Nr))[:, None]
+            d2.scatter_(1, pos_c, torch.where(valid, torch.full_like(cur, float("inf")), cur))
         vals, inds = torch.topk(d2, k=k_eff, dim=1, largest=False, sorted=True)
         dists_out[s0:e0] = torch.sqrt(vals.clamp(min=0.0))
         idx_out[s0:e0] = inds
@@ -203,25 +210,17 @@ def _build_synthetic_doublet_coo_from_sample(
     """Form exact physical droplet sums X_{p1} + X_{p2} inside one capture channel in O(nnz_sample)."""
     device = mat.device
     Nb = sample_end - sample_start
-    if len(mat._blocks) == 1:
-        r_parts, c_parts, v_parts = [], [], []
-        for r0, r1, rl, cl, vl in mat.iter_row_range(sample_start, sample_end):
-            if rl.numel() > 0:
-                r_parts.append((rl.long() + (r0 - sample_start)).to(torch.int32))
-                c_parts.append(cl)
-                v_parts.append(vl / phi_val)
-        if not r_parts:
+    sample_csr = mat.sample_csr_device(sample_start, sample_end)
+    if sample_csr is not None:
+        starts, col_s, val_raw = sample_csr
+        if col_s.numel() == 0:
             return (
                 torch.empty(0, dtype=torch.int32, device=device),
                 torch.empty(0, dtype=torch.int32, device=device),
                 torch.empty(0, dtype=torch.float32, device=device),
             )
-        row_s = torch.cat(r_parts).long() if len(r_parts) > 1 else r_parts[0].long()
-        col_s = torch.cat(c_parts) if len(c_parts) > 1 else c_parts[0]
-        val_s = torch.cat(v_parts) if len(v_parts) > 1 else v_parts[0]
-        counts = torch.bincount(row_s, minlength=Nb)
-        starts = torch.zeros(Nb + 1, dtype=torch.long, device=device)
-        starts[1:] = torch.cumsum(counts, dim=0)
+        val_s = val_raw / phi_val
+        counts = starts[1:] - starts[:-1]
 
         def gather_p(parents: torch.Tensor):
             c_p = counts[parents]
@@ -308,6 +307,7 @@ def _binomial_thin_to_targets(
     vt_int = torch.binomial(v_int, pe, generator=gen)
     u = torch.rand(v_frac.shape, dtype=v_frac.dtype, device=device, generator=gen)
     v_out = vt_int + (u < (v_frac * pe)).float()
+    del v_int, v_frac, pe, vt_int, u
     keep = v_out > 0.0
     return r_syn[keep], c_syn[keep], v_out[keep]
 
@@ -476,8 +476,9 @@ def _fit_coexpr_exclusivity_stream(
         if not ok.any():
             continue
         rb, cb = rd[ok], cd[ok]
-        ord_r = torch.argsort(rb, stable=True)
-        rb, cb = rb[ord_r], cb[ord_r]
+        if rb.numel() > 1 and bool((rb[1:] < rb[:-1]).any().item()):
+            ord_r = torch.argsort(rb, stable=True)
+            rb, cb = rb[ord_r], cb[ord_r]
         cnts = torch.bincount(rb, minlength=n_sh)
         starts = torch.zeros(n_sh + 1, dtype=torch.long, device=device)
         starts[1:] = torch.cumsum(cnts, dim=0)
@@ -527,8 +528,9 @@ def _eval_coexpr_exclusivity_stream(
         if not ok.any():
             continue
         rb, cb = rd[ok], cd[ok]
-        ord_r = torch.argsort(rb, stable=True)
-        rb, cb = rb[ord_r], cb[ord_r]
+        if rb.numel() > 1 and bool((rb[1:] < rb[:-1]).any().item()):
+            ord_r = torch.argsort(rb, stable=True)
+            rb, cb = rb[ord_r], cb[ord_r]
         cnts = torch.bincount(rb, minlength=n_sh)
         starts = torch.zeros(n_sh + 1, dtype=torch.long, device=device)
         starts[1:] = torch.cumsum(cnts, dim=0)
@@ -1137,12 +1139,12 @@ def score_doublets_nb_pu(
                     Z_sr = Z_b_ref[keep_s]
                     ls_sr = ls_ref[keep_s]
                     _, nb_lo = _gpu_batched_knn_exact(Z_b, Z_sr, k=min(k_nn, int(Z_sr.shape[0])))
-                    dL_obs = ls_obs - ls_sr[nb_lo].median(dim=1).values
+                    dL_obs = ls_obs - _row_median(ls_sr[nb_lo])
                     ls_med = ls_sr.median()
                     ls_mad = float((torch.median(torch.abs(ls_sr - ls_med)) * 1.4826).clamp(min=0.15).item())
                 else:
                     Z_sr, ls_sr = Z_b_ref, ls_ref
-                    dL_obs = ls_obs - ls_ref[nb_lo_init].median(dim=1).values
+                    dL_obs = ls_obs - _row_median(ls_ref[nb_lo_init])
                     ls_med = ls_ref.median()
                     ls_mad = float((torch.median(torch.abs(ls_ref - ls_med)) * 1.4826).clamp(min=0.15).item())
                 dL_ref = dL_obs[ref_sub] if ref_sub is not None else dL_obs
@@ -1156,7 +1158,7 @@ def score_doublets_nb_pu(
 
             ls_syn = torch.log(L_syn_full.clamp(min=1.0))
             _, nb_ls = _gpu_batched_knn_exact(Z_syn_full, Z_sr, k=min(k_nn, int(Z_sr.shape[0])))
-            dL_syn = ls_syn - ls_sr[nb_ls].median(dim=1).values
+            dL_syn = ls_syn - _row_median(ls_sr[nb_ls])
             ng_syn = torch.bincount(r_syn[v_syn >= 0.5].long(), minlength=n_syn).float().clamp(min=1.0)
             del r_syn, v_syn
             rich_syn = torch.log(ng_syn) - (coef_rich[0] + coef_rich[1] * ls_syn + coef_rich[2] * ls_syn * ls_syn)
