@@ -931,6 +931,7 @@ def _safe_eigh_f64(T_mat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 def _converged_power_svd(mv, mvt, G: int, r_sub: int, device: torch.device, gen: torch.Generator, min_iter: int = 3, max_iter: int = 6, tol: float = 2e-3, col_priority: torch.Tensor | None = None):
     """Symmetric convergence-stopped subspace-iteration SVD (column-order & seed invariant when col_priority is supplied)."""
+    r_sub = max(1, min(int(r_sub), int(G)))
     if col_priority is not None and int(col_priority.numel()) == G:
         top_g = torch.topk(col_priority.double(), k=r_sub, largest=True, sorted=True).indices
         Omega = torch.zeros((G, r_sub), dtype=torch.float32, device=device)

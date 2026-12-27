@@ -156,7 +156,7 @@ class RowBlockMatrix:
                 reclaim = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
                 free_mem = torch.cuda.mem_get_info(self.device)[0] + reclaim
                 need_bytes = 8 * (self.total_nnz + self.n_obs + 1)
-                if need_bytes <= min(scratch // 2, free_mem - scratch):
+                if need_bytes <= min(max(scratch // 2, free_mem // 4), free_mem - scratch):
                     self._row_cut = np.r_[0, np.cumsum(self._row_nnz, dtype=np.int64)]
                     self._packed_enabled = True
                     self._load_packed()

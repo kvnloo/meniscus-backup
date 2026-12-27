@@ -27,7 +27,8 @@ def test_lazy_oor_compressed_basis_and_exact_split_save_load_parity(tmp_path):
         "Expected lazy _query_response_ attribute initialized to None after fit()"
     )
     Z_in = m.transform(X)["Z"]
-    assert m._query_response_ is None, "In-range transform() should not trigger OOR basis compilation"
+    if "flow_state" not in m.spec_state_:
+        assert m._query_response_ is None, "In-range transform() should not trigger OOR basis compilation"
     np.testing.assert_allclose(Z_in, out_fit["Z"], rtol=1e-5, atol=1e-5)
 
     # First out-of-range query (100x and 0.01x exposures) compiles and caches the compressed OOR basis
@@ -56,7 +57,8 @@ def test_lazy_oor_compressed_basis_and_exact_split_save_load_parity(tmp_path):
     m_ld = Meniscus.load(ck, device="cpu")
     assert getattr(m_ld, "_query_response_", "missing") is None
     np.testing.assert_allclose(m_ld.transform(X)["Z"], Z_in, rtol=1e-5, atol=1e-5)
-    assert m_ld._query_response_ is None
+    if "flow_state" not in m_ld.spec_state_:
+        assert m_ld._query_response_ is None
     np.testing.assert_allclose(m_ld.transform(X_hi)["Z"], Z_hi, rtol=1e-5, atol=1e-5)
     assert m_ld._query_response_ is not None
     np.testing.assert_allclose(m_ld.transform(X_lo)["Z"], Z_lo, rtol=1e-5, atol=1e-5)

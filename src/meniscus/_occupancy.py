@@ -166,7 +166,7 @@ class _AsymDepth:
         tol_q = math.sqrt(np.finfo(np.float32).eps)
         for q_init in starts:
             q = q_init
-            tau = self.tau0
+            tau = 0.5
             prev = -math.inf
             for _ in range(128):
                 par, (v, w) = self._update(q, tau)
@@ -176,17 +176,20 @@ class _AsymDepth:
                 l1 = (w - self.base)[self.ix] + (math.log(p1) if p1 > 0.0 else -math.inf)
                 gain = float(np.sum(np.logaddexp(l0, l1))) + dp
                 out = expit(l1 - l0)
-                res = float(np.max(np.abs(q - out)))
+                res = max(float(np.max(np.abs(q - out))), abs(b / (a + b) - tau))
                 imp = gain - prev
                 eps = math.sqrt(eps_f) * (1.0 + n + abs(gain))
                 if not (np.isfinite(out).all() and math.isfinite(gain)):
                     break
-                if imp < -eps or imp <= 0.0:
+                if imp < -eps:
+                    break
+                if res <= tol_q and imp <= eps:
+                    prev, q = gain, out
+                    break
+                if imp == 0.0 and prev == gain:
                     break
                 prev, q = gain, out
                 tau = b / (a + b)
-                if res <= tol_q and imp <= eps:
-                    break
             alts.append((prev, q))
         best_gain, best_q = max(alts, key=lambda r: r[0])
         ev = best_gain - math.log(max(n, 2))
@@ -217,7 +220,7 @@ def _estimate_range_occupancy(
         if vl.numel() == 0:
             continue
         n_nnz += int(vl.numel())
-        if float(vl.min().item()) < 0.0:
+        if not bool(torch.isfinite(vl).all().item()) or float(vl.min().item()) < 0.0:
             return np.ones(n, dtype=np.float64), -math.inf
         n_nonint += int((vl != vl.round()).sum().item())
         if n_nonint > 0 and n_nonint / max(n_nnz, 1) > 1e-4:
@@ -234,7 +237,7 @@ def _estimate_range_occupancy(
 
     if n_nnz == 0 or (n_nonint / max(n_nnz, 1)) > 1e-4:
         return np.ones(n, dtype=np.float64), -math.inf
-    inv_scale = (1.0 / float(g_gcd)) if g_gcd > 1 else 1.0
+    inv_scale = (1.0 / float(g_gcd)) if (n_nonint == 0 and g_gcd > 1) else 1.0
     if inv_scale != 1.0:
         d_t = (d_t * inv_scale).round()
         Y_t = (Y_t * inv_scale).round()

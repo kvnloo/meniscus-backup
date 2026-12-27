@@ -14,6 +14,7 @@ import torch
 
 from ._matrix import RowBlockMatrix, build_group_order, validate_sparse_data
 from ._directmark import _compile_frozen_query, directmark_rate_svd, project_directmark_frozen
+from ._flow import fit_acquisition_flow, project_acquisition_flow_frozen
 from ._spectral import (
     resolve_device,
     estimate_batch_pcr_factor,
@@ -651,11 +652,7 @@ class Meniscus:
         b_idx = torch.as_tensor(b_idx_ord_np, dtype=torch.long, device=device)
         s_idx = torch.as_tensor(s_idx_ord_np, dtype=torch.long, device=device)
 
-        # 1. Pass-1 per-sample physical PCR amplification factor phi_s_init >= 1.0 (low-mean Fano)
-        phi_s = estimate_batch_pcr_factor(mat, sample_starts, S, G_act)
-        phi_cell = phi_s[s_idx]
-
-        # 1b. Unsupervised per-sample droplet occupancy (zero-cutoff symmetric molecular + asymmetric log-depth)
+        # 1. Unsupervised per-sample droplet occupancy (zero-cutoff symmetric molecular + asymmetric log-depth)
         occ_w_np, occ_ev = estimate_sample_occupancy_blocks(mat, sample_starts, S, G_act)
         occ_active = (occ_ev > 0.0) and (float(occ_w_np.min()) < 0.9999)
         occ_t = torch.as_tensor(np.maximum(occ_w_np, 1e-300), dtype=torch.float64, device=device) if occ_active else None
@@ -665,10 +662,19 @@ class Meniscus:
             occ_row_order = (row_order[occ_keep_np] if row_order is not None else np.flatnonzero(occ_keep_np).astype(np.int64))
             mat_occ = RowBlockMatrix(X_src, device=device, active_genes=active_genes, row_order=occ_row_order)
             b_occ = b_idx[occ_keep_t] if b_idx is not None else None
+            occ_counts_s = np.array([int(occ_keep_np[sample_starts[si] : sample_starts[si + 1]].sum()) for si in range(S)], dtype=np.int64)
+            occ_starts = np.concatenate([[0], np.cumsum(occ_counts_s)])
+            mat_stat, stat_starts, stat_n = mat_occ, occ_starts, int(mat_occ.n_obs)
         else:
             occ_keep_t = None
             mat_occ = None
             b_occ = None
+            occ_starts = None
+            mat_stat, stat_starts, stat_n = mat, sample_starts, N_full
+
+        # 1b. Pass-1 per-sample physical PCR amplification factor phi_s_init >= 1.0 (low-mean Fano on occupied rows)
+        phi_s = estimate_batch_pcr_factor(mat_stat, stat_starts, S, G_act)
+        phi_cell = phi_s[s_idx]
 
         def _run_spectral(phi_c, th_in, *, compute_null, K_fixed):
             if mat_occ is not None:
@@ -680,6 +686,8 @@ class Meniscus:
                 st_all = dict(st_sub)
                 st_all["Z"] = Z_all
                 st_all["L"] = L_all
+                if int(st_all["K_star"]) == 0:
+                    st_all["U"] = torch.empty((N_full, 0), dtype=torch.float32, device=device)
                 return st_all
             return anscombe_nb_svd(
                 mat, phi_c, b_idx, B, th_in,
@@ -689,28 +697,30 @@ class Meniscus:
         # 2. Pass 1: Fast streamed Anscombe-NB SVD -> aligned micro-states -> unconditional conditional phi_s & theta_g
         th_init = torch.full((G_act,), 10.0, dtype=torch.float32, device=device)
         p1 = _run_spectral(phi_cell, th_init, compute_null=False, K_fixed=30)
-        M_micro = max(2, min(128, int(round(math.sqrt(N_full) * 0.5))))
+        M_micro = max(2, min(128, int(round(math.sqrt(stat_n) * 0.5))))
+        Z_p1_stat = p1["Z"][occ_keep_t] if occ_keep_t is not None else p1["Z"]
+        b_p1_stat = b_occ if occ_keep_t is not None else b_idx
         Z_for_theta = (
-            batch_unique_safe_align(p1["Z"], b_idx, torch.ones(N_full, device=device), B, n_rounds=3, seed=self.seed)
+            batch_unique_safe_align(Z_p1_stat, b_p1_stat, torch.ones(stat_n, device=device), B, n_rounds=3, seed=self.seed)
             if B > 1
-            else p1["Z"]
+            else Z_p1_stat
         )
         state_idx = fast_kmeans_anchors(Z_for_theta, M_micro, seed=self.seed)
         M = int(state_idx.max().item()) + 1
 
         # Unconditional within-cluster occupied-strata PCR factor refinement (eliminates DE inflation on UMI!)
-        phi_s = refine_conditional_sample_pcr_factor(mat, state_idx, sample_starts, M, S, G_act)
+        phi_s = refine_conditional_sample_pcr_factor(mat_stat, state_idx, stat_starts, M, S, G_act)
         phi_cell = phi_s[s_idx]
+        phi_stat = phi_cell[occ_keep_t] if occ_keep_t is not None else phi_cell
 
         # Estimate conditional EB NB dispersion theta_g on effective molecule counts in O(nnz)
         theta_g = estimate_conditional_eb_dispersion_streamed(
-            mat, phi_cell, state_idx, sample_starts, M, S, G_act
+            mat_stat, phi_stat, state_idx, stat_starts, M, S, G_act
         )
         del p1, Z_for_theta
 
         # 3. Pass 2: Globally centered self-stopping block Anscombe-NB SVD with 3-draw exact NB parallel null
         spec_raw = _run_spectral(phi_cell, theta_g, compute_null=True, K_fixed=None)
-        del mat_occ
         L_eff = spec_raw["L"]
         K_star = spec_raw["K_star"]
         K_raw = spec_raw["K_raw"]
@@ -781,6 +791,16 @@ class Meniscus:
             spec_raw["w_g"] = spec_rate["w_g"]
             spec_raw["emb_mode"] = spec_rate["emb_mode"]
             spec_raw["dm_plan"] = spec_rate.get("dm_plan")
+            if spec_raw["dm_plan"] is not None:
+                _fl_comp = _compile_frozen_query(spec_raw["dm_plan"], spec_raw["V"])
+                _z_fl_stat, _fl_st = fit_acquisition_flow(mat_stat, phi_stat, spec_raw["dm_plan"], spec_raw["V"], compiled=_fl_comp)
+                if _fl_st is not None:
+                    if occ_keep_t is not None:
+                        spec_raw["Z"] = project_acquisition_flow_frozen(mat, phi_cell, spec_raw["dm_plan"], spec_raw["V"], _fl_st, compiled=_fl_comp)
+                    else:
+                        spec_raw["Z"] = _z_fl_stat
+                    spec_raw["flow_state"] = _fl_st
+                self._query_response_ = _fl_comp
             if B > 1:
                 Z_final_ord, self.align_state_ = batch_unique_safe_align(
                     spec_raw["Z"], b_idx, singlet_w, B, n_rounds=10, seed=self.seed, return_state=True
@@ -788,6 +808,8 @@ class Meniscus:
             else:
                 Z_final_ord = spec_raw["Z"]
                 self.align_state_ = None
+        if mat_occ is not None:
+            mat_occ.clear_cache()
         mat.clear_cache()
 
         # Restore original cell order if sample grouping permuted rows
@@ -1150,14 +1172,22 @@ class Meniscus:
                     L_q.index_add_(0, _rl.long() + _r0, _vl.double())
             L_q_eff = (L_q / phi_q.double().clamp(min=1e-12)).clamp(min=1.0)
             _dm_plan = self.spec_state_["dm_plan"]
-            _t_log_q = L_q_eff.double().clamp(min=1e-6).log()
-            _need_oor = bool(((_t_log_q < _dm_plan["lo"] - 1e-9) | (_t_log_q > _dm_plan["hi"] + 1e-9)).any().item())
-            if _need_oor and getattr(self, "_query_response_", None) is None:
-                self._query_response_ = _compile_frozen_query(_dm_plan, self.spec_state_["V"])
-            Z_q = project_directmark_frozen(
-                mat_q, phi_q, L_q_eff, _dm_plan, self.spec_state_["V"], device,
-                compiled=getattr(self, "_query_response_", None),
-            )
+            _fl_st = self.spec_state_.get("flow_state")
+            if _fl_st is not None:
+                if getattr(self, "_query_response_", None) is None:
+                    self._query_response_ = _compile_frozen_query(_dm_plan, self.spec_state_["V"])
+                Z_q = project_acquisition_flow_frozen(
+                    mat_q, phi_q, _dm_plan, self.spec_state_["V"], _fl_st, compiled=self._query_response_
+                )
+            else:
+                _t_log_q = L_q_eff.double().clamp(min=1e-6).log()
+                _need_oor = bool(((_t_log_q < _dm_plan["lo"] - 1e-9) | (_t_log_q > _dm_plan["hi"] + 1e-9)).any().item())
+                if _need_oor and getattr(self, "_query_response_", None) is None:
+                    self._query_response_ = _compile_frozen_query(_dm_plan, self.spec_state_["V"])
+                Z_q = project_directmark_frozen(
+                    mat_q, phi_q, L_q_eff, _dm_plan, self.spec_state_["V"], device,
+                    compiled=getattr(self, "_query_response_", None),
+                )
         else:
             Z_q, _ = project_anscombe_nb_frozen(mat_q, self.spec_state_, phi_cell=phi_q)
         align_st = getattr(self, "align_state_", None)
@@ -1566,6 +1596,10 @@ class Meniscus:
                 arrays[f"dm_{k_dm}"] = dm_plan[k_dm].detach().cpu().numpy().astype(np.float64)
             for idx_a, a_t in enumerate(dm_plan["A"]):
                 arrays[f"dm_A{idx_a}"] = a_t.detach().cpu().numpy().astype(np.float64)
+        fl_st = self.spec_state_.get("flow_state")
+        if fl_st is not None:
+            for k_fl in ("m_u", "b_u", "rate", "U"):
+                arrays[f"flow_{k_fl}"] = fl_st[k_fl].detach().cpu().numpy().astype(np.float64)
         align_st = getattr(self, "align_state_", None)
         if align_st is not None:
             meta["align_sigma"] = float(align_st["sigma"])
@@ -1634,6 +1668,14 @@ class Meniscus:
                     "w_e": torch.as_tensor(data["dm_w_e"], dtype=torch.float64, device=dev),
                     "B_w": torch.as_tensor(data["dm_B_w"], dtype=torch.float64, device=dev),
                 }
+                if "flow_U" in data.files:
+                    m.spec_state_["flow_state"] = {
+                        "m_u": torch.as_tensor(data["flow_m_u"], dtype=torch.float64, device=dev),
+                        "b_u": torch.as_tensor(data["flow_b_u"], dtype=torch.float64, device=dev),
+                        "rate": torch.as_tensor(data["flow_rate"], dtype=torch.float64, device=dev),
+                        "U": torch.as_tensor(data["flow_U"], dtype=torch.float64, device=dev),
+                        "R": float(meta["dm_R"]),
+                    }
             m.Z_ref_ = torch.as_tensor(data["Z_ref"], dtype=torch.float32, device=dev)
             m.active_genes_ = np.asarray(data["active_genes"], dtype=bool)
             m.n_vars_full_ = int(meta["n_vars_full"])
