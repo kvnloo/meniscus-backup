@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from ._alignment import fast_kmeans_anchors
-from ._ambient import _unit, _added, _merge_from_counts_matrix, _segment_totals, _ordered_totals
+from ._ambient import CHUNK, _unit, _added, _merge_from_counts_matrix, _segment_totals, _ordered_totals, _exact_counts, _row_totals
 from ._matrix import RowBlockMatrix, safe_multinomial
 from ._spectral import project_anscombe_nb_frozen, _build_int32_csr_forward, _csr_mm
 
@@ -35,12 +35,30 @@ def _gpu_batched_knn_exact(
     ref_norm2 = (X_ref**2).sum(dim=1)[None, :]
     ref_T = X_ref.T
     eff_batch = min(batch_size, max(64, 64_000_000 // max(Nr, 1)))
+    # Always compute the query norms on the original slab. A transpose can
+    # make the reduction run down a different dimension on a shorter panel.
+    # Only split the standard row-major single-precision kernel. BLAS can
+    # reduce in a different order for other precisions and transposed queries.
+    split = device.type == "cpu" and X_query.dtype == torch.float32 and X_query.is_contiguous()
+    panel = min(eff_batch, max(64, CHUNK // max(Nr, 1))) if split else eff_batch
+    work = X_query.new_empty((min(Nq, panel), Nr)) if device.type == "cpu" else None
 
-    for s0 in range(0, Nq, eff_batch):
-        e0 = min(Nq, s0 + eff_batch)
+    def groups():
+        for start in range(0, Nq, eff_batch):
+            length = min(Nq - start, eff_batch)
+            norms = (X_query[start:start + length] ** 2).sum(dim=1, keepdim=True)
+            count = (length + panel - 1) // panel
+            for i in range(count):
+                a, b = i * length // count, (i + 1) * length // count
+                yield start + a, start + b, norms[a:b]
+
+    for s0, e0, q_norm2 in groups():
         q = X_query[s0:e0]
-        q_norm2 = (q**2).sum(dim=1, keepdim=True)
-        d2 = q_norm2 + ref_norm2
+        if work is not None:
+            d2 = work[: len(q)]
+            torch.add(q_norm2, ref_norm2, out=d2)
+        else:
+            d2 = q_norm2 + ref_norm2
         d2.addmm_(q, ref_T, alpha=-2.0)
         d2.clamp_(min=0.0)
         if self_ref_pos is not None and Nr > 0:
@@ -126,6 +144,9 @@ def _gpu_batched_knn_ivf(
     dists_out = torch.empty((Nq, k_eff), dtype=torch.float32, device=device)
     idx_out = torch.empty((Nq, k_eff), dtype=torch.long, device=device)
 
+    if self_ref_pos is not None and device.type == "cpu":
+        origin = torch.arange(Nr, device=device)
+        slot = torch.empty_like(origin)
     for c_id in range(n_list_eff):
         qs, qe = int(q_starts[c_id]), int(q_starts[c_id + 1])
         if qe <= qs:
@@ -164,7 +185,14 @@ def _gpu_batched_knn_ivf(
         self_loc = None
         if self_ref_pos is not None:
             sp_q = self_ref_pos[q_idx]
-            if (sp_q >= 0).any():
+            if device.type == "cpu":
+                # ref_orig is unique. Its inverse supplies the self exclusion
+                # in linear time, including queries absent from this bank.
+                slot.fill_(-1)
+                slot[ref_orig] = origin[:len(ref_orig)]
+                self_loc = slot[sp_q.clamp(0, Nr - 1)]
+                self_loc.masked_fill_((sp_q < 0) | (sp_q >= Nr), -1)
+            elif (sp_q >= 0).any():
                 ro_sort, ro_perm = torch.sort(ref_orig)
                 pos_s = torch.searchsorted(ro_sort, sp_q.clamp(min=0))
                 in_b = (sp_q >= 0) & (pos_s < ro_sort.numel())
@@ -211,24 +239,34 @@ def _parent_merge_cpu(mat, phi_val, sample_start, p1_loc, p2_loc, n_syn):
             continue
         lo = torch.as_tensor(left.data, dtype=torch.float32) / phi_val
         hi = torch.as_tensor(right.data, dtype=torch.float32) / phi_val
-        unit = max(_unit(v, terms) for v in (lo, hi) if v.numel())
-        for side, v in ((left, lo), (right, hi)):
-            side.data = torch.round(v.double() / unit).long().numpy()
-        # CSR addition drops explicit zeros. Keep them when rounding sends an
-        # input to zero: even a zero event occupies a random-stream position.
-        if (left.nnz and left.data.min() == 0) or (right.nnz and right.data.min() == 0):
-            import scipy.sparse as sp
-            joined = sp.vstack((left, right), format="csr")
-            perm = np.arange(2*(stop-start)).reshape(2, -1).T.ravel()
-            joined = joined[perm]
-            summed = sp.csr_matrix((joined.data, joined.indices, joined.indptr[::2]), shape=left.shape)
-            summed.sum_duplicates()
-        else:
+        extents = [torch.aminmax(v) for v in (lo, hi) if v.numel()]
+        least = min(pair[0] for pair in extents)
+        most = max(pair[1] for pair in extents)
+        # Each parent is a canonical CSR row, so a gene has at most two
+        # contributing counts. In this case binary32 addition is the final
+        # rounding of their exact sum, just as after integer coalescence.
+        if _exact_counts(least, most, terms, 2):
+            left.data, right.data = lo.numpy(), hi.numpy()
             summed = left + right
+        else:
+            unit = max(_unit(v, terms) for v in (lo, hi) if v.numel())
+            for side, v in ((left, lo), (right, hi)):
+                side.data = torch.round(v.double() / unit).long().numpy()
+            # CSR addition drops explicit zeros. Keep them when rounding sends an
+            # input to zero: even a zero event occupies a random-stream position.
+            if (left.nnz and left.data.min() == 0) or (right.nnz and right.data.min() == 0):
+                import scipy.sparse as sp
+                joined = sp.vstack((left, right), format="csr")
+                perm = np.arange(2*(stop-start)).reshape(2, -1).T.ravel()
+                joined = joined[perm]
+                summed = sp.csr_matrix((joined.data, joined.indices, joined.indptr[::2]), shape=left.shape)
+                summed.sum_duplicates()
+            else:
+                summed = left + right
         summed.sort_indices()
         rows.append(np.repeat(np.arange(start, stop, dtype=np.int32), np.diff(summed.indptr)))
         cols.append(np.asarray(summed.indices, dtype=np.int32))
-        values.append((summed.data.astype(np.float64) * unit).astype(np.float32))
+        values.append(summed.data if summed.dtype == np.float32 else (summed.data.astype(np.float64) * unit).astype(np.float32))
     if not rows:
         return torch.empty(0, dtype=torch.int32), torch.empty(0, dtype=torch.int32), torch.empty(0)
     return tuple(torch.from_numpy(np.concatenate(part)) for part in (rows, cols, values))
@@ -331,7 +369,7 @@ def _binomial_thin_to_targets(
         offsets = torch.searchsorted(r_syn.contiguous(), torch.arange(n_syn + 1, dtype=r_syn.dtype, device=device))
         L_syn = _ordered_totals(v_syn, offsets)
     else:
-        L_syn = _added((n_syn,), r_syn.long(), v_syn.double())
+        L_syn = _row_totals(r_syn, v_syn, n_syn)
     p_thin = (L_tgt.double() / L_syn.clamp(min=1.0)).clamp(0.0, 1.0).float()
     pe = p_thin[r_syn]
     v_int = torch.floor(v_syn)
@@ -770,11 +808,19 @@ def _row_sums(terms, ptr):
     # Both extrema suffice for the shared unit. This consumes only temporaries.
     lo, hi = torch.aminmax(terms)
     unit = _unit(torch.stack((lo, hi)), len(terms))
-    values = terms.div_(unit).round_().long().numpy()
+    # On a short run, even the largest possible sum of absolute rounded
+    # integers fits in a binary64 mantissa.  Accumulate in place there; very
+    # long rows keep the integer path. +0 restores the integer sum's zero sign.
+    widest = int(np.diff(ptr).max())
+    largest = round(max(abs(float(lo)), abs(float(hi))) / unit)
+    vals = terms.div_(unit).round_()
+    dtype = np.float64 if widest * largest <= 1 << 53 else np.int64
+    if dtype == np.int64:
+        vals = vals.long()
     nonempty = ptr[:-1] != ptr[1:]
-    total = np.zeros(len(ptr) - 1, dtype=np.int64)
-    total[nonempty] = np.add.reduceat(values, ptr[:-1][nonempty])
-    return torch.from_numpy(total).double() * unit
+    total = np.zeros(len(ptr) - 1, dtype=dtype)
+    total[nonempty] = np.add.reduceat(vals.numpy(), ptr[:-1][nonempty])
+    return torch.from_numpy(total).double().add_(0.0).mul_(unit)
 
 
 def _score_llr_block(
@@ -799,6 +845,15 @@ def _score_llr_block(
     starts = _row_offsets(rc, n_c)
     n_pairs = int(logP2.shape[0])
     tk = min(top_k, n_pairs)
+    scratch = None
+    if device.type == 'cpu':
+        # Reuse one set of event vectors across all sparse products, across
+        # proposals and across Newton steps. Keep the original solve width
+        # and the global dyadic units of every block.
+        cuts = torch.cat((starts[:-1:4096], starts[-1:]))
+        extent = int(cuts.diff().max()) if n_c else 0
+        scratch = P_mg.new_empty((6, extent), dtype=torch.float64)
+        flat = P_mg.contiguous().view(-1).double()
     for b0 in range(0, n_c, 4096):
         b1_idx = min(n_c, b0 + 4096)
         p0, p1 = int(starts[b0].item()), int(starts[b1_idx].item())
@@ -806,12 +861,18 @@ def _score_llr_block(
         if p1 <= p0:
             out[b0:b1_idx] = 0.0
             continue
-        r_s = rc[p0:p1].long() if b0 == 0 else rc[p0:p1].long() - b0
-        c_s = cc[p0:p1].long()
-        v_s = vc[p0:p1]
         offset = starts[b0:b1_idx + 1] - p0
-        vcd = v_s.double()
-        Xt = _build_int32_csr_forward(r_s.to(torch.int32), c_s.to(torch.int32), vcd, nc_s, G, crow=offset.to(torch.int32))
+        if scratch is None:
+            r_s = rc[p0:p1].long() if b0 == 0 else rc[p0:p1].long() - b0
+            c_s = cc[p0:p1].long()
+            vcd = vc[p0:p1].double()
+            mix = gradient = None
+        else:
+            row, vcd, p1_nz, dp_nz, mix, gradient = scratch[:, :p1 - p0]
+            r_s = row.view(torch.long).copy_(rc[p0:p1]).sub_(b0)
+            c_s = cc[p0:p1]
+            vcd.copy_(vc[p0:p1])
+        Xt = _build_int32_csr_forward(r_s.int(), c_s.int(), vcd, nc_s, G, crow=offset.int())
         if device.type == "cpu":
             offset = offset.numpy()
         b1 = _csr_mm(Xt, logP1.double().T).max(dim=1).values.float()
@@ -827,20 +888,38 @@ def _score_llr_block(
         del Xt
         for ki in range(tk):
             ci = top_i[:, ki]
-            p1_nz = P_mg[pair_i_t[ci][r_s], c_s].double()
-            dp_nz = P_mg[pair_j_t[ci][r_s], c_s].double().sub_(p1_nz)
+            if scratch is None:
+                p1_nz = P_mg[pair_i_t[ci][r_s], c_s].double()
+                dp_nz = P_mg[pair_j_t[ci][r_s], c_s].double().sub_(p1_nz)
+            else:
+                # Before the first gradient, its storage holds one linear
+                # address per event. Each profile is read exactly once.
+                addr = gradient.view(torch.long)
+                for indices, target in ((pair_i_t, p1_nz), (pair_j_t, dp_nz)):
+                    torch.take(indices[ci].mul_(G), r_s, out=addr).add_(c_s)
+                    torch.take(flat, addr, out=target)
+                dp_nz.sub_(p1_nz)
             alpha = torch.full((nc_s,), 0.5, dtype=torch.float64, device=device)
+
+            def probability():
+                a = torch.take(alpha, r_s, out=mix) if mix is not None else alpha[r_s]
+                return a.mul_(dp_nz).add_(p1_nz).clamp_(min=1e-9)
+
             for _ in range(4):
-                pmix = alpha[r_s].mul_(dp_nz).add_(p1_nz).clamp_(min=1e-9)
-                ratio = dp_nz / pmix
-                del pmix
-                first = vcd * ratio
-                hess = _row_sums(ratio.mul_(first), offset)
+                if scratch is None:
+                    pmix = alpha[r_s].mul_(dp_nz).add_(p1_nz).clamp_(min=1e-9)
+                    ratio = dp_nz / pmix
+                    del pmix
+                    first = vcd * ratio
+                    hess = _row_sums(ratio.mul_(first), offset)
+                else:
+                    ratio = torch.div(dp_nz, probability(), out=mix)
+                    first = torch.mul(vcd, ratio, out=gradient)
+                    hess = _row_sums(torch.mul(first, ratio, out=mix), offset)
                 grad = _row_sums(first, offset)
                 del ratio, first
                 alpha = (alpha + (grad / hess.clamp(min=1e-6)).clamp(-0.3, 0.3)).clamp(0.05, 0.95)
-            pmix = alpha[r_s].mul_(dp_nz).add_(p1_nz).clamp_(min=1e-9)
-            ll2_prof = _row_sums(pmix.log_().mul_(vcd), offset)
+            ll2_prof = _row_sums(probability().log_().mul_(vcd), offset)
             best_v = torch.maximum(best_v, ll2_prof)
         out[b0:b1_idx] = (best_v.float() - b1).clamp(min=0.0)
     return out
@@ -924,8 +1003,8 @@ def _eval_llr_coo(
         if p1_e <= p0:
             continue
         out[c0:c1_e] = _score_llr_block(
-            rl[p0:p1_e].long() - c0,
-            cl[p0:p1_e].long(),
+            rl[p0:p1_e] - c0,
+            cl[p0:p1_e] if device.type == "cpu" else cl[p0:p1_e].long(),
             vl[p0:p1_e],
             c1_e - c0,
             G,

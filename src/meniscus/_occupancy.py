@@ -149,7 +149,6 @@ class _AsymDepth:
                 break
         self.base = u
         self.p0 = self._penalty(a, b)
-        self.tau0 = tau
 
     def fit(self, vote: np.ndarray) -> tuple[np.ndarray, float]:
         n = self.n

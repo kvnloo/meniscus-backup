@@ -125,6 +125,23 @@ def _build_int32_csr_forward(
         return torch.sparse_csr_tensor(crow, col_i32, val_f32, size=(N, G), device=device)
 
 
+def _moments(blocks):
+    """CPU event slices for one-dimensional ordered scatter sums.
+
+    Keep the original shard row base even if a slice begins inside a row.
+    Sums update the same accumulator in input order. Do not use these
+    slices for a block reduction, matrix product or vector nonlinearity.
+    """
+    from ._ambient import CHUNK
+    for start, stop, row, col, val in blocks:
+        if val.device.type != "cpu":
+            yield start, stop, row, col, val
+        else:
+            for first in range(0, val.numel(), CHUNK):
+                at = slice(first, first + CHUNK)
+                yield start, stop, row[at], col[at], val[at]
+
+
 def estimate_batch_pcr_factor(
     mat_or_row,
     col_or_starts,
@@ -156,7 +173,7 @@ def estimate_batch_pcr_factor(
             s_x = torch.zeros(G_use, dtype=torch.float64, device=device)
             s_x2 = torch.zeros(G_use, dtype=torch.float64, device=device)
             # Pass 1 on sample slice [st, en): L_s, s_x, s_x2
-            for r0, r1, rl, cl, vl in mat.iter_row_range(st, en):
+            for r0, r1, rl, cl, vl in _moments(mat.iter_row_range(st, en)):
                 if rl.numel() == 0:
                     continue
                 vd = vl.double()
@@ -168,7 +185,7 @@ def estimate_batch_pcr_factor(
             if tot_L <= 0.0:
                 continue
             s_xl = torch.zeros(G_use, dtype=torch.float64, device=device)
-            for r0, r1, rl, cl, vl in mat.iter_row_range(st, en):
+            for r0, r1, rl, cl, vl in _moments(mat.iter_row_range(st, en)):
                 if rl.numel() == 0:
                     continue
                 s_xl.scatter_add_(0, cl.long(), vl.double() * L_s[rl.long() + (r0 - st)])
@@ -219,7 +236,7 @@ def refine_conditional_sample_pcr_factor(
         Y_mg = torch.zeros((M, G), dtype=torch.float64, device=device)
         g_gcd_s = 0
         nonint_s = False
-        for r0, r1, rl, cl, vl in mat.iter_row_range(st, en):
+        for r0, r1, rl, cl, vl in _moments(mat.iter_row_range(st, en)):
             if rl.numel() == 0:
                 continue
             r_loc = rl.long() + (r0 - st)
@@ -250,7 +267,7 @@ def refine_conditional_sample_pcr_factor(
         s_x = torch.zeros(G, dtype=torch.float64, device=device)
         s_x2 = torch.zeros(G, dtype=torch.float64, device=device)
         sum_xmu = torch.zeros(G, dtype=torch.float64, device=device)
-        for r0, r1, rl, cl, vl in mat.iter_row_range(st, en):
+        for r0, r1, rl, cl, vl in _moments(mat.iter_row_range(st, en)):
             if rl.numel() == 0:
                 continue
             r_loc = rl.long() + (r0 - st)
@@ -478,6 +495,27 @@ def _asinh_pearson_delta(ve: torch.Tensor, mu: torch.Tensor, inv_th: float) -> t
 def _gram_rows(n_genes, genes, rows, weights, basis):
     """Column sums of the weighted row basis, without repeated index columns."""
     from ._ambient import _added
+    if genes.device.type == "cpu":
+        # The quantizer is shared by this *whole* contraction, not each strip.
+        # Monotonicity of absolute products lets us choose the largest basis
+        # entry before expanding the row. Accumulation in integer units is
+        # independent of strip order and identical to _added on the full tensor.
+        from ._ambient import CHUNK, _unit
+        width = basis.shape[1]
+        result = torch.zeros((n_genes, width), dtype=torch.long, device=genes.device)
+        if not len(rows) or not width:
+            return result.double()
+        largest = weights.abs() * basis.abs().amax(1).index_select(0, rows)
+        unit = _unit(largest, len(rows))
+        tile = max(1, CHUNK // width)
+        for i in range(0, len(rows), tile):
+            take = slice(i, i + tile)
+            # Match _added: ordinary type promotion for products, then float64
+            # before division (the unit need not be representable in float32).
+            value = (weights[take, None] * basis.index_select(0, rows[take])).double()
+            result.index_add_(0, genes[take], value.div_(unit).round_().long())
+            del value
+        return result.double().mul_(unit)
     if genes.device.type != "cuda":
         return _added((n_genes, basis.shape[1]), genes, weights[:, None] * basis[rows])
     order = torch.argsort(genes.int(), stable=True)
@@ -511,7 +549,7 @@ def _asinh_pearson_stats_streamed(
     use_b = (batch_idx is not None) and (n_batches > 1)
     s_xb = torch.zeros((n_batches, G), dtype=torch.float64, device=device) if use_b else None
 
-    for r0, r1, rl, cl, vl in mat.iter_blocks():
+    for r0, r1, rl, cl, vl in _moments(mat.iter_blocks()):
         if rl.numel() == 0:
             continue
         r_g = rl.long() + r0
@@ -590,14 +628,16 @@ def _asinh_pearson_stats_streamed(
         cs = cl.long()
         ve = vl / phi_cell[r_g]
         mu = L_safe[r_g] * p_glob[cs]
-        inv_sig = torch.rsqrt((mu + (mu * mu) * inv_th).clamp(min=1e-18))
-        r_0 = -mu * inv_sig
-        y_0 = _ASINH_SCALE * torch.asinh(r_0 * inv_s)
-        y_x = _ASINH_SCALE * torch.asinh(((ve - mu) * inv_sig) * inv_s)
-        dy = y_x - y_0
-        del y_x, mu
+        # Keep the full vector length of the transcendental calls. Only
+        # reuse temporaries, never a view of the input counts.
+        inv_sig = (mu * mu).mul_(inv_th).add_(mu).clamp_(min=1e-18).rsqrt_()
+        r_0 = (-mu).mul_(inv_sig)
+        dy = ((ve - mu) * inv_sig).mul_(inv_s).asinh_().mul_(_ASINH_SCALE)
+        dy.sub_((r_0 * inv_s).asinh_().mul_(_ASINH_SCALE))
+        del mu
         if single_shard:
             dy_nz_single = dy
+        del r_0, inv_sig
         dyd = dy.double()
         # Exact Gram column sums for A = D - U_L V_b^T:
         # diag(A^T A) = diag(D^T D) + diag(V_b (U_L^T U_L) V_b^T) - 2 diag((D^T U_L) V_b^T)
@@ -610,8 +650,10 @@ def _asinh_pearson_stats_streamed(
             du_acc += torch.from_numpy(np.asarray(D_sp.T @ U_L[r0:r1].numpy(), dtype=np.float64))
             del D_sp
             if sum_yb is not None:
-                bi_np = batch_idx[r_g].numpy()
-                sum_yb += torch.from_numpy(np.bincount(bi_np * G + cs_np, weights=dyd_np, minlength=n_batches * G)).view(n_batches, G)
+                bins = batch_idx[r_g].long().mul_(G).add_(cs)
+                sum_yb += torch.from_numpy(np.bincount(bins.numpy(), weights=dyd_np, minlength=n_batches * G)).view(n_batches, G)
+                del bins
+            del cs_np, dyd_np
         else:
             sum_y += _added((G,), cs, dyd, dim=0)
             sum_y2 += _added((G,), cs, dyd * dyd, dim=0)
@@ -621,30 +663,27 @@ def _asinh_pearson_stats_streamed(
                 du_acc += _gram_rows(G, cs[_c0:_c1], r_g[_c0:_c1], dyd[_c0:_c1], U_L)
             if sum_yb is not None:
                 sum_yb += _added((n_batches * G,), batch_idx[r_g] * G + cs, dyd, dim=0).view(n_batches, G)
-        del dyd, dy, y_0
+        del dyd, dy
 
         # Smoothly sqrt(N_b)-bounded per-gene NB Pearson increment kills single-cell outlier variance spikes
         if p_bg is not None and cb_p is not None:
-            del inv_sig, r_0
             bi = batch_idx[r_g]
             mu_b = L_safe[r_g] * p_bg[bi, cs]
-            is_b = torch.rsqrt((mu_b + (mu_b * mu_b) * inv_th_vec[cs]).clamp(min=1e-18))
-            r0_b = -mu_b * is_b
-            ce = cb_p[bi]
-            dp = (ce * torch.tanh((ve * is_b) / ce)).double()
-            del ce, is_b, mu_b, bi
-            sum_p2.scatter_add_(0, cs, dp * dp + 2.0 * r0_b.double() * dp)
-            del r0_b
+            inv_sig = (mu_b * mu_b).mul_(inv_th_vec[cs]).add_(mu_b).clamp_(min=1e-18).rsqrt_()
+            r_0 = mu_b.neg_().mul_(inv_sig)
+            radius = cb_p[bi]
+            del mu_b, bi
         else:
-            del inv_sig, r_0
             mu_g = L_safe[r_g] * p_glob[cs]
-            is_g = torch.rsqrt((mu_g + (mu_g * mu_g) * inv_th_vec[cs]).clamp(min=1e-18))
-            r0_g = -mu_g * is_g
-            dp = (c_p * torch.tanh((ve * is_g) / c_p)).double()
-            del is_g, mu_g
-            sum_p2.scatter_add_(0, cs, dp * dp + 2.0 * r0_g.double() * dp)
-            del r0_g
-        del dp, cs, r_g, rl, cl, vl, ve
+            inv_sig = (mu_g * mu_g).mul_(inv_th_vec[cs]).add_(mu_g).clamp_(min=1e-18).rsqrt_()
+            r_0 = mu_g.neg_().mul_(inv_sig)
+            radius = c_p
+            del mu_g
+        dp = ((ve * inv_sig) / radius).tanh_().mul_(radius).double()
+        del inv_sig, radius, ve, r_g, rl, cl, vl
+        cross = r_0.double().mul_(2.0).mul_(dp)
+        sum_p2.scatter_add_(0, cs, dp.square_().add_(cross))
+        del dp, r_0, cross, cs
 
     sum_y2 = sum_y2 - 2.0 * (V_b * du_acc).sum(dim=1)
     del du_acc
@@ -1286,6 +1325,54 @@ def _operator_cache(mat: RowBlockMatrix, weighted):
     return pairs
 
 
+def _cpu_residual_cache(mat: RowBlockMatrix, weighted, itemsize: int):
+    """Store immutable residual marks in their original precision, by shard.
+
+    The existing column-sort allowance bounds retained storage, not the
+    number of observations. Every retained CSR has one marker and one
+    int32 index per event, plus its int32 row starts. Make the stable
+    transpose on demand if a second orientation would exceed the budget.
+    Backed inputs with unknown size continue to stream.
+    """
+    n = mat.total_nnz
+    if n < 0:
+        return None
+    scratch = 48 * mat.max_block_nnz
+    shards = len(mat._blocks)
+    one = n * (itemsize + 4) + 4 * (mat.n_obs + shards)
+    if one > scratch:
+        return None
+    both = one + n * (itemsize + 4) + 4 * shards * (mat.n_vars + 1) <= scratch
+    pairs = []
+    for start, stop, row, col, val in mat.iter_blocks():
+        fwd = rev = None
+        if row.numel():
+            if row.numel() >= (1 << 31):
+                return None
+            marks = weighted(row.long() + start, col.long(), val)
+            size = stop - start
+            ptr = torch.searchsorted(row.contiguous(), torch.arange(size + 1, device=row.device, dtype=row.dtype), out_int32=True)
+            fwd = sp.csr_matrix((marks.numpy(), col.numpy(), ptr.numpy()), shape=(size, mat.n_vars), copy=False)
+            if both:
+                rev = fwd.tocsc().T
+        pairs.append((start, stop, fwd, rev))
+    return pairs
+
+
+def _cached_mm(matrix, dense: torch.Tensor) -> torch.Tensor:
+    if torch.is_tensor(matrix):
+        return _csr_mm(matrix, dense)
+    # Preserve the original float64 sparse product, including the exact order
+    # of the stored rows. The packed binary32 marks expand without rounding.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=UserWarning)
+        sparse = torch.sparse_csr_tensor(
+            torch.from_numpy(matrix.indptr), torch.from_numpy(matrix.indices),
+            torch.from_numpy(matrix.data).double(), size=matrix.shape,
+        )
+    return _csr_mm(sparse, dense)
+
+
 def anscombe_nb_svd(
     mat: RowBlockMatrix,
     phi_cell: torch.Tensor,
@@ -1343,6 +1430,8 @@ def anscombe_nb_svd(
 
     use_fused_krylov = (N > G) and (G >= 4)
     cached = None if (single_shard or use_fused_krylov) else _operator_cache(mat, _weighted)
+    if not single_shard and use_fused_krylov and device.type == "cpu":
+        cached = _cpu_residual_cache(mat, _weighted, max(w_g.element_size(), phi_cell.element_size()))
     if single_shard:
         r0, r1, rl, cl, _ = next(mat.iter_blocks())
         D_csr, D_csr_T = _build_int32_csr_pair(rl, cl, (dy_nz_single * w_g[cl.long()]).double(), N, G, assume_row_sorted=True)
@@ -1364,7 +1453,7 @@ def anscombe_nb_svd(
             for r0, r1, fwd, _ in cached:
                 blk = -(U_L[r0:r1] @ v_low) - shift
                 if fwd is not None:
-                    blk = _csr_mm(fwd, Vd) + blk
+                    blk = _cached_mm(fwd, Vd) + blk
                 out[r0:r1] = blk.float()
             return out
 
@@ -1444,6 +1533,16 @@ def anscombe_nb_svd(
             u_h = torch.zeros((U_L.shape[1], V.shape[1]), dtype=torch.float64, device=device)
             shift64 = (cm_w64 @ Vd)[None, :]
             h_sum = torch.zeros((1, V.shape[1]), dtype=torch.float64, device=device)
+            if cached is not None:
+                for r0, r1, fwd, rev in cached:
+                    Hd_b = -(U_L[r0:r1] @ v_low64) - shift64
+                    if fwd is not None:
+                        Hd_b = _cached_mm(fwd, Vd) + Hd_b
+                        Y += _cached_mm(rev if rev is not None else fwd.tocsc().T, Hd_b)
+                    u_h += U_L[r0:r1].T @ Hd_b
+                    h_sum += Hd_b.sum(dim=0, keepdim=True)
+                    del Hd_b
+                return Y - V_b_w @ u_h - cm_w64[:, None] * h_sum
             for r0, r1, rl, cl, vl in mat.iter_blocks():
                 n_b = r1 - r0
                 Hd_b = -(U_L[r0:r1] @ v_low64) - shift64
@@ -1906,8 +2005,8 @@ def project_anscombe_nb_frozen(
         if device.type == "cuda":
             L_q = _ordered_totals(vq_s, ptr_r)
         else:
-            from ._ambient import _added
-            L_q = _added((N_q,), rq_s.long(), vq_s.double())
+            from ._ambient import _row_totals
+            L_q = _row_totals(rq_s, vq_s, N_q, ptr_r)
         L_qs = L_q.clamp(min=1.0).float()
         if nnz_q == 0 or K == 0:
             Z_q = torch.zeros((N_q, K), dtype=torch.float32, device=device)
@@ -2015,7 +2114,7 @@ def estimate_conditional_eb_dispersion_streamed(
         st_s = state_idx[st:en]
         L_s = torch.zeros(n_s, dtype=torch.float64, device=device)
         Y_mg = torch.zeros((M, G_use), dtype=torch.float64, device=device)
-        for r0, r1, rl, cl, vl in mat.iter_row_range(st, en):
+        for r0, r1, rl, cl, vl in _moments(mat.iter_row_range(st, en)):
             if rl.numel() == 0:
                 continue
             r_g = rl.long() + r0
@@ -2040,7 +2139,7 @@ def estimate_conditional_eb_dispersion_streamed(
         eff_sx += (P_mg * e1_sm[:, None]).sum(dim=0)
         eff_mu2 += ((P_mg * P_mg) * e2_sm[:, None]).sum(dim=0)
 
-        for r0, r1, rl, cl, vl in mat.iter_row_range(st, en):
+        for r0, r1, rl, cl, vl in _moments(mat.iter_row_range(st, en)):
             if rl.numel() == 0:
                 continue
             r_g = rl.long() + r0

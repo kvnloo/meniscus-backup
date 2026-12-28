@@ -65,6 +65,33 @@ def _unit(value: Tensor, terms: int) -> float:
     return 2.0 ** (math.ceil(math.log2(max(float(value.abs().max()) * terms, 1e-200))) - 62) if value.numel() else 1.0
 
 
+def _exact_counts(low: Tensor, high: Tensor, terms: int, width: int) -> bool:
+    """Can binary32 counts bypass integer quantization and sum exactly in binary64?"""
+    a, b = float(low), float(high)
+    if not 0.0 < a <= b < math.inf:
+        return False
+    # Every positive binary32 in [a,b] is a multiple of q.  The lower bound on
+    # the exponent also covers subnormals. Reject if quantization can change a
+    # value, or any partial sum could need more than 53 bits on that lattice.
+    q = math.ldexp(1.0, max(-149, math.frexp(a)[1] - 24))
+    return q >= _unit(high, terms) and b / q <= (1 << 53) // width
+
+
+def _row_totals(rows: Tensor, values: Tensor, size: int, offsets: Tensor | None = None) -> Tensor:
+    """Row sums for ordered CPU counts, in exactly the units of ``_added``."""
+    if values.dtype == torch.float32 and values.numel():
+        if offsets is None and bool(torch.all(rows[1:] >= rows[:-1])):
+            offsets = torch.searchsorted(rows.contiguous(), torch.arange(size + 1, dtype=rows.dtype, device=rows.device))
+        if offsets is not None:
+            runs = np.diff(offsets.numpy())
+            if _exact_counts(*torch.aminmax(values), values.numel(), int(runs.max())):
+                occupied = runs > 0
+                total = np.zeros(size, dtype=np.float64)
+                total[occupied] = np.add.reduceat(values.numpy(), offsets.numpy()[:-1][occupied], dtype=np.float64)
+                return torch.from_numpy(total)
+    return _added((size,), rows.long(), values.double())
+
+
 def _segment_totals(terms: Tensor, offsets: Tensor) -> Tensor:
     """Sum contiguous runs in the same dyadic integer units as _added.
 
@@ -193,6 +220,85 @@ EXPONENTS = np.arange(-100, 181) * FINE     # grid of exponents with which a gen
 SHARES_OF_SOUP = np.r_[np.exp(-STEP * np.arange(90)), 0.0]             # grid of the share of what a type shows of a gene that is soup
 
 
+def _count_bin(x: Tensor) -> Tensor:
+    k = torch.round(x).long().clamp(min=1)
+    return torch.where(k < 64, k, 64 + (16 * torch.log2(k.double() / 64)).long()).clamp(max=511)
+
+
+def _count_table(blocks: Blocks, cell: Tensor, genes: int, weight: Tensor):
+    """Replace repeated sorting of the same bins by a ragged table on CPU.
+
+    Range per (type, depth bin, gene) includes only observed endpoints and
+    their gaps. Use the direct table only when the two offsets per group and
+    two int64 accumulators plus one byte per slot fit the sparse workspace:
+    the key, two values, inverse, two quantized terms and two destinations
+    are eight 8-byte words per occupied bin. Each distinct endpoint certifies
+    one occupied bin, even when its weight ultimately rounds to zero.
+    """
+    groups = (int(cell.max()) + 1) * genes if cell.numel() else 0
+    lo = hi = None
+    for row, gene, x in blocks():
+        if not x.numel():
+            continue
+        if lo is None:
+            # Check before allocating even the two int16 endpoints. The
+            # largest group-only scratch is an endpoint plus two offsets.
+            # The existing sparse pass holds key, inverse, two values and
+            # two pairs of double temporaries for every incoming event.
+            if 18 * groups > 64 * len(x):
+                return None
+            lo = torch.full((groups,), 512, dtype=torch.int16, device=cell.device)
+            hi = torch.zeros_like(lo)
+        group = cell[row] * genes + gene
+        digit = _count_bin(x).short()
+        hi.scatter_reduce_(0, group, digit, reduce="amax")
+        lo.scatter_reduce_(0, group, digit, reduce="amin")
+    if lo is None:
+        return None
+    occupied = int(torch.count_nonzero(hi >= lo) + torch.count_nonzero(hi > lo))
+    ends = (hi - lo).add_(1).clamp_min_(0).long().cumsum_(0)
+    del lo
+    slots = int(ends[-1])
+    if 16 * groups + 17 * slots > 64 * occupied:
+        return None
+    shift = hi.long().neg_().add_(ends).sub_(1)
+    del hi, group, digit
+    table = torch.zeros((2, slots), dtype=torch.long, device=cell.device)
+    used = torch.zeros(slots, dtype=torch.bool, device=cell.device)
+    unit, count, peak = 1., 0, 0
+    for row, gene, x in blocks():
+        w = weight[row].double()
+        y = w * x.double()
+        bound = w.new_tensor([float(peak) * unit])
+        if w.numel():
+            bound = torch.stack((bound[0], w.abs().max(), y.abs().max()))
+        now = _unit(bound, count + len(x))
+        # _added returns doubles between blocks. Only avoid that round trip
+        # when every integer fits in their significand and the unit is fixed.
+        if now != unit or peak > (1 << 53):
+            for part in table.flatten().split(CHUNK):
+                part.copy_(part.double().mul_(unit).div_(now).round_())
+        unit = now
+        at = shift[cell[row] * genes + gene] + _count_bin(x)
+        used.index_fill_(0, at, True)
+        count = int(torch.count_nonzero(used))
+        table[0].index_add_(0, at, w.div_(unit).round_().long())
+        table[1].index_add_(0, at, y.div_(unit).round_().long())
+        low, high = torch.aminmax(table)
+        peak = max(-int(low), int(high))
+    del at, w, y
+    loc = used.nonzero().flatten()
+    del used
+    group = torch.searchsorted(ends, loc, right=True)
+    keys = loc - shift[group]
+    keys.add_(group.mul_(512))
+    del group, shift, ends
+    picked = table.index_select(1, loc)
+    del table, loc
+    parts = picked.T.contiguous().double().mul_(unit)
+    return keys, parts
+
+
 class _Types:
     """Counts of one sample by type, depth and gene, and the part of them that the type's typical droplet shows.
 
@@ -238,15 +344,18 @@ class _Types:
 
     def _histogram(self, blocks: Blocks, cell: Tensor, weight: Tensor) -> None:
         """Weight and mean of the counts of every size (exact up to 64, then in steps of 4 %) by bin and gene."""
-        keys, parts = torch.zeros(0, dtype=torch.long, device=self.device), torch.zeros((0, 2), dtype=F64, device=self.device)
-        for row, gene, x in blocks():
-            k = torch.round(x).long().clamp(min=1)
-            k = torch.where(k < 64, k, 64 + (16 * torch.log2(k.double() / 64)).long()).clamp(max=511)
-            w = weight[row]
-            k = torch.cat([keys, (cell[row] * self.G + gene) * 512 + k])
-            v = torch.cat([parts, torch.stack([w, w * x.double()], 1)])
-            keys, to = torch.unique(k, return_inverse=True)
-            parts = _added((len(keys), 2), to, v)
+        direct = _count_table(blocks, cell, self.G, weight) if self.device.type == "cpu" else None
+        if direct is not None:
+            keys, parts = direct
+        else:
+            keys, parts = torch.zeros(0, dtype=torch.long, device=self.device), torch.zeros((0, 2), dtype=F64, device=self.device)
+            for row, gene, x in blocks():
+                k = _count_bin(x)
+                w = weight[row]
+                k = torch.cat([keys, (cell[row] * self.G + gene) * 512 + k])
+                v = torch.cat([parts, torch.stack([w, w * x.double()], 1)])
+                keys, to = torch.unique(k, return_inverse=True)
+                parts = _added((len(keys), 2), to, v)
         self._w, self._x = parts[:, 0], parts[:, 1] / parts[:, 0].clamp(min=1e-300)
         self._cell = keys // 512 // self.G
         self._gene = keys // 512 % self.G
@@ -490,6 +599,216 @@ ETA = np.arange(-120, 11) * STEP            # grid of log(soup / average count) 
 RATIO = np.arange(-120, 91) * STEP          # grid of log(share of a gene in the soup / share in the profile it is measured against)
 
 
+def _curvature(bend, weight, storage=None):
+    """Compute the same weighted pair products as ``einsum('age,bge,ge->ab')``.
+
+    Without a path optimizer PyTorch multiplies the two bends first and
+    then reduces the columns in (level, gene) order. Keep exactly that batch
+    shape, down to one gene, but put the operands in that memory order once.
+    A view into the fit-local buffer holds the outer products for all types.
+    """
+    if storage is None:
+        return torch.einsum('age,bge,ge->ab', bend, bend, weight)
+    m, g, e = bend.shape
+    x = bend.transpose(1, 2).contiguous()
+    pairs = storage[:m * m * e * g].view(m, m, e, g)
+    torch.mul(x[:, None], x[None], out=pairs)
+    return torch.bmm(pairs.view(1, m * m, e * g), weight.T.contiguous().view(1, e * g, 1)).view(m, m)
+
+
+def _upper_positions(where: Tensor, width: int, dtype: torch.dtype):
+    """Locate both neighbors on a right-to-left cumulative grid.
+
+    Levels of a silent type are shared across genes. Keep that stride zero
+    until the gathers: this saves both integer index arrays over all genes.
+    The interpolation weights still refer to the original (forward) axis.
+    """
+    at = where[:, :1] if where.stride(1) == 0 else where
+    at = at.clamp(0, width - 1.0001)
+    i = at.long()
+    fraction = (at - i).to(dtype)
+    left = width - 1 - i
+    return left.expand_as(where), (left - 1).expand_as(where), 1 - fraction, fraction
+
+
+def _apply_upper(reversed_table: Tensor, positions, kernel: Tensor) -> tuple[Tensor, Tensor]:
+    """Consume a temporary in reverse order; retain the norm and the filtered values."""
+    left, right, a, b = positions
+    up = reversed_table.cumsum_(-1)
+    read = up.gather(-1, left).mul_(a)
+    read.add_(up.gather(-1, right).mul_(b))
+    return read @ kernel, up[..., -1].clone()
+
+
+def _upper_map(levels, rate: Tensor, kind: Tensor, where: Tensor, stray: float, work=None):
+    """Compile one fixed grid for repeated evaluations of the mixture weights.
+
+    Reverse the small density basis once per evaluation, not the expanded
+    gene-by-level table. Multiplication and each cumulative sum are unchanged.
+    """
+    n, g = kind.shape
+    types, _, j = rate.shape
+    positions = _upper_positions(where, j, rate.dtype)
+    index = (kind + len(levels.pieces) * torch.arange(n, device=rate.device)[:, None]).flatten()
+    reverse = rate.flip([-1])
+    kernel = levels._filter(stray, rate.dtype)
+
+    scan = rate.new_empty((n, g, j)) if work is None else work
+    lower = rate.new_empty(where.shape)
+    upper = torch.empty_like(lower)
+    left, right, a, b = positions
+
+    def read(basis: Tensor) -> tuple[Tensor, Tensor]:
+        # Only the current iteration consumes this grid. Both interpolation
+        # buffers retain the original size and contiguous order throughout.
+        torch.index_select(basis.flip([-1]).reshape(-1, j), 0, index, out=scan.view(-1, j))
+        # Every candidate of a type sees the same rates. Broadcast the
+        # original type-by-gene bank, not n copies of it.
+        scan.view(types, -1, g, j).mul_(reverse[:, None]).cumsum_(-1)
+        torch.gather(scan, -1, left, out=lower).mul_(a)
+        torch.gather(scan, -1, right, out=upper).mul_(b)
+        lower.add_(upper)
+        return torch.matmul(lower, kernel, out=upper), scan[..., -1].clone()
+
+    return read
+
+
+def _read_upper(levels, table: Tensor, where: Tensor, stray: float, return_norm: bool = False):
+    positions = _upper_positions(where, table.shape[-1], table.dtype)
+    value, norm = _apply_upper(table.flip([-1]), positions, levels._filter(stray, table.dtype))
+    return (value, norm) if return_norm else value
+
+
+def _growth_terms(table: _Tables, pace: Tensor, spread: Tensor, deviation: Tensor):
+    """Growth penalty, score and curvature shared by all foreign-share updates."""
+    square = spread.float()[:, None, None] ** 2
+    variance = table.error + square
+    left = table.exponent - table.slope * (pace.float()[:, None, None] + deviation)
+    z = left.square().div_(variance)
+    bend = (TAIL + 1) / (TAIL + z)
+    bend.mul_(table.slope).div_(variance)
+    pull = bend * left
+    bend.mul_(table.slope)
+    far = z.div_(TAIL).log1p_().mul_(-(TAIL + 1) / 2).sub_(0.5 * torch.log1p(square / table.error))
+    return far, pull, bend
+
+
+def _variant_block(levels, rate, table, kind, pace, spread, deviation, rest, nobody, common, variants, work=None):
+    """Fix the other types' evidence while updating this block of candidate shares.
+
+    A gene has either its own switch (``tell``), or one switch shared with
+    peers. Its independent low/high odds apply in the first case, the joint
+    low/high odds in the second. Cache all terms independent of the weights.
+    """
+    batch, genes, steps = table.level.shape
+    shape = (len(rest[0]), variants, genes, steps)
+    tell = (kind > 0).view(*shape[:3], 1)
+    far, pull, bend = (v.view(shape) for v in _growth_terms(table, pace, spread, deviation))
+    level = table.level.view(shape)
+    read = _upper_map(levels, rate, kind, table.where, table.stray, work)
+    base, first, second, low_other, high_other, pull_other, bend_other = rest.unsqueeze(2)
+    low_prior, high_prior = math.log(nobody), math.log(1 - nobody)
+    shared_low = low_other + low_prior
+    # Preserve the original vector length even for the term independent
+    # of this variant. Some transcendental kernels use a different scalar tail.
+    shared_odds = ((high_other + high_prior) - shared_low).expand(shape).contiguous()
+    shared = torch.sigmoid(shared_odds)
+    log_shared = torch.nn.functional.softplus(shared_odds)
+    score_other = torch.where(tell, shared * pull_other, 0.)
+    curvature_other = torch.where(tell, shared * bend_other, 0.)
+    score = torch.where(tell, pull, pull_other + pull)
+    curvature = torch.where(tell, bend, bend_other + bend)
+    c2 = common.float() ** 2
+    held = (TAIL + 1) / (TAIL * c2 + deviation ** 2)
+    anchor = held * deviation
+
+    # The likelihood uses one original-size grid for each of low, high,
+    # joint low and odds. Reuse them as score, curvature and move only after
+    # preserving the evidence that can be needed by subsequent types.
+    low = rate.new_empty(shape)
+    lo, odds = shared, shared_odds
+    zero = rate.new_zeros(())
+
+    def apply(silent: Tensor, basis: Tensor, keep: bool):
+        p = silent.gather(1, kind).view(*shape[:3], 1)
+        response, norm = read(basis)
+        torch.add(level, torch.where(tell, torch.log(p), 0.), out=low)
+        high = response.clamp_(min=1e-30).log_().view(shape)
+        high.add_(torch.where(tell, torch.log1p(-p), 0.)).add_(far)
+        torch.add(low_other, low, out=lo).add_(low_prior)
+        torch.add(high_other, high, out=odds).add_(high_prior)
+        torch.where(tell, low, lo, out=lo)
+        torch.where(tell, high, odds, out=odds).sub_(lo)
+        made = torch.sigmoid(odds)
+        soft = torch.nn.functional.softplus(odds)
+        mine = None
+        if keep:
+            mine = rate.new_empty((7, *shape))
+            torch.add(low, soft, out=mine[0])
+            torch.mul(made, pull, out=mine[1])
+            torch.mul(made, bend, out=mine[2])
+            for plane in mine[:3]:
+                torch.where(tell, plane, zero, out=plane)
+            for plane, value in zip(mine[3:], (low, high, pull, bend)):
+                torch.where(tell, zero, value, out=plane)
+            mine = mine.view(7, batch, genes, steps)
+        alone = torch.add(lo, soft, out=odds).add_(base).add_(shared_low).add_(log_shared)
+        seen = torch.where(tell, alone, lo.add_(base).add_(soft))
+        p_all = torch.mul(made, score, out=odds).add_(first).add_(score_other)
+        b_all = torch.mul(made, curvature, out=lo).add_(second).add_(curvature_other)
+        move = torch.add(b_all, held, out=low).reciprocal_().mul_(torch.sub(p_all, anchor, out=high))
+        seen.add_(p_all.sub_(torch.mul(move, 0.5, out=high).mul_(b_all)).mul_(move))
+        seen.sub_(move.add_(deviation).square_().div_(c2 * TAIL).log1p_().mul_((TAIL + 1) / 2))
+        seen.sub_(b_all.mul_(c2).log1p_().mul_(0.5))
+        return mine, made.view(batch, genes, steps), norm, seen.view(batch, genes, steps)
+
+    return apply
+
+
+def _peer_sum(levels, rate, t, kind, state, dev):
+    """Sum the original seven masked contributions one at a time instead of stacking them."""
+    tell = (kind > 0)[..., None]
+    p = state.silent.gather(1, kind)[..., None]
+    tab = levels.density(state.own, kind).mul_(rate)
+    # `count` uses the forward sum here, not the right-to-left cumulative sum
+    # returned by the foreign-share likelihood. They need not round alike.
+    norm = tab.sum(-1)
+    seen = _read_upper(levels, tab, t.where, t.stray)
+    del tab
+    far, pull, bend = _growth_terms(t, state.pace, state.spread, dev)
+    low = t.level + torch.where(tell, torch.log(p), 0.)
+    low.add_(far if t.grows else 0.)
+    high = seen.clamp_(min=1e-30).log_().add_(torch.where(tell, torch.log1p(-p), 0.)).add_(far)
+    del far, seen
+    odds = high - low
+    m = torch.sigmoid(odds)
+    work = torch.empty_like(low)
+    zero = low.new_zeros(())
+
+    def reduce(value, native=True):
+        if native:
+            torch.where(tell, value, zero, out=work)
+        else:
+            torch.where(tell, zero, value, out=work)
+        return work.sum(0)
+
+    native = reduce(torch.nn.functional.softplus(odds).add_(low))
+    silent, shared = reduce(low, False), reduce(high, False)
+    del low, high, odds
+    x = reduce(pull if t.grows else m * pull)
+    y = reduce(bend if t.grows else m * bend)
+    parts = native, x, y, silent, shared, reduce(pull, False), reduce(bend, False)
+    seen, every, move, doubt = levels.together(parts, state.nobody, state.common, dev, t.grows)
+    made = torch.where(tell, m, every)
+    if not t.grows:
+        pull.mul_(made)
+        bend.mul_(made)
+    # Adding the masked +0 restores the sign of zero after a zero posterior.
+    pull.add_(0.)
+    bend.add_(0.)
+    return seen, every, move, doubt, made, pull, bend, norm
+
+
 class _Levels:
     """The level s_g = reference_g * exp(eta_g) at which the soup shows gene g, from everything all types show; the reference is what the average droplet shows.
 
@@ -554,6 +873,8 @@ class _Levels:
 
     def _from(self, table: Tensor, where: Tensor, stray: float, return_norm: bool = False):
         """Unnormalised upper-tail likelihood on the level grid, averaged over type-level scatter."""
+        if table.device.type == "cpu":
+            return _read_upper(self, table, where, stray, return_norm)
         up = _upper(table)
         res = _read(up, where) @ self._filter(stray, table.dtype)
         return (res, up[..., 0]) if return_norm else res
@@ -692,9 +1013,9 @@ class _Levels:
         return seen, every, move, doubt
 
     @staticmethod
-    def own_growth(pull: Tensor, bend: Tensor, made: Tensor, post: Tensor, move: Tensor, doubt: Tensor, k: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    def own_growth(pull: Tensor, bend: Tensor, made: Tensor, post: Tensor, move: Tensor, doubt: Tensor, k: Tensor, storage: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """What the genes that a type makes say about its pace and spread, the genes' deviations fitted along: matrix [B, B] and vector [B] of the best change of all paces, and sum and weight [B] of the squares, relative to the present spread, that own genes stray by.  ``k``: how much of what is left over is straying, not error."""
-        matrix = torch.diag((bend * post).double().sum((1, 2))) - torch.einsum("age,bge,ge->ab", bend, bend, post * doubt).double()
+        matrix = torch.diag((bend * post).double().sum((1, 2))) - _curvature(bend, post * doubt, storage).double()
         squares = k ** 2 * (pull ** 2 / bend.clamp(min=1e-30) - 2 * move * pull + (move ** 2 + doubt) * bend) + k * (1 - k) * made
         return matrix, ((pull - bend * move) * post).double().sum((1, 2)), (squares * post).double().sum((1, 2)), (k * made * post).double().sum((1, 2))
 
@@ -719,6 +1040,7 @@ class _Levels:
         norm: Tensor | None = None,
         of: Tensor | None = None,
         of_sum: Tensor | None = None,
+        work: Tensor | None = None,
     ) -> Tensor:
         """Of the genes of every kind [B, kinds, 2 + pieces]: how many there are, how many of them the type makes, and how these speak for the pieces of the density of own rates."""
         if of is None:
@@ -726,7 +1048,14 @@ class _Levels:
         if of_sum is None:
             of_sum = of.sum(1)[..., None]
         denom = (norm[..., None] if norm is not None else (rate * density).sum(-1, keepdim=True)).clamp(min=1e-30)
-        r = rate * (made[..., None] / denom)
+        if work is None:
+            r = rate * (made[..., None] / denom)
+        else:
+            # The upward scan is dead after computing the likelihood and
+            # its norm. Reuse it for the same full-width mixture update.
+            t, g, j = rate.shape
+            torch.mul(rate[:, None], (made[..., None] / denom).view(t, -1, g, 1), out=work.view(t, -1, g, j))
+            r = work
         speak = torch.einsum("bkj,kpj->bkp", torch.einsum("bgk,bgj->bkj", of, r), self.pieces)
         return torch.cat([of_sum, (of * made[..., None]).sum(1)[..., None], speak], 2)
 
@@ -752,14 +1081,24 @@ class _Levels:
         if spectra is None:
             state = state._replace(nobody=1e-6)
         law, eye = self._law(state.load, state.agree, spectra, G), torch.eye(M, dtype=F64, device=self.device) / PACE_SPREAD ** 2
+        storage = None
+        if rate.device.type == 'cpu':
+            import torch.backends.opt_einsum as oe
+            if not oe.enabled:
+                storage = rate.new_empty(M * M * min(G, GENES) * self.E)
         for it in range(rounds + 1):
             sums, found = None, []
             for a in range(0, G, GENES):                                       # genes that are handled at once
                 g = slice(a, a + GENES)
                 part, k, deviation = t.genes(g), kind[:, g], state.deviation[g]
                 tell = k > 0
-                parts, makes, density = self.seen(rate[:, g], part, k, state.silent, state.own, state.pace, state.spread, deviation)
-                seen, every, move, doubt = self.together(parts.sum(1), state.nobody, state.common, deviation, t.grows)
+                if rate.device.type == "cpu":
+                    seen, every, move, doubt, made, pull, bend, norm = _peer_sum(self, rate[:, g], part, k, state, deviation)
+                    density = None
+                else:
+                    parts, makes, density = self.seen(rate[:, g], part, k, state.silent, state.own, state.pace, state.spread, deviation)
+                    seen, every, move, doubt = self.together(parts.sum(1), state.nobody, state.common, deviation, t.grows)
+                    norm = None
                 if learn and it < rounds:
                     told = tell.any(0)
                     state = state._replace(**self._learn(seen[told], state, None if spectra is None else [v[g][told] for v in spectra]))
@@ -768,14 +1107,15 @@ class _Levels:
                 post = torch.softmax(law[g] + seen, 1)
                 found.append((post, ((1 - every) * post).sum(1), deviation + move, doubt))
                 if it < rounds:
-                    made = torch.where(tell[..., None], makes, every)
-                    pull, bend = parts[1] + every * parts[5], parts[2] + every * parts[6]
-                    if t.grows:
-                        pull, bend = parts[1] + parts[5], parts[2] + parts[6]
+                    if rate.device.type != "cpu":
+                        made = torch.where(tell[..., None], makes, every)
+                        pull, bend = parts[1] + every * parts[5], parts[2] + every * parts[6]
+                        if t.grows:
+                            pull, bend = parts[1] + parts[5], parts[2] + parts[6]
                     s2, c2, new = state.spread.float()[:, None, None] ** 2, state.common.float() ** 2, deviation + move
                     known = post * (1 - doubt * (TAIL + 1) / (TAIL * c2 + deviation ** 2)).clamp(min=0)          # how much is known of a gene's deviation
-                    now = (*self.own_growth(pull, bend, torch.ones_like(made) if t.grows else made, post, move, doubt, s2 / (part.error + s2)),
-                           self.count(rate[:, g], density, (made * post).sum(-1), k), found[-1][1][~tell.all(0)].double().sum(), (~tell.all(0)).double().sum(),
+                    now = (*self.own_growth(pull, bend, torch.ones_like(made) if t.grows else made, post, move, doubt, s2 / (part.error + s2), storage),
+                           self.count(rate[:, g], density, (made * post).sum(-1), k, norm=norm), found[-1][1][~tell.all(0)].double().sum(), (~tell.all(0)).double().sum(),
                            (known * ((TAIL + 1) / (TAIL + new ** 2 / c2) * new ** 2 + doubt)).double().sum(), known.double().sum(), score)
                     sums = now if sums is None else tuple(x + y for x, y in zip(sums, now))
                 else:
@@ -841,10 +1181,16 @@ class _Levels:
         of_j = torch.nn.functional.one_hot(kind, K).to(rate.dtype)
         of_j_sum = of_j.sum(1)[..., None]
         k_pos = kind > 0
+        work = torch.empty_like(rate, memory_format=torch.contiguous_format) if rate.device.type == "cpu" else None
+        read = _upper_map(self, rate, kind, t.where, t.stray, work) if work is not None else None
         for it in range(rounds + 1):
-            density = self.density(own, kind)
-            table = rate * density
-            made_raw, norm2d = self._from(table, t.where, t.stray, return_norm=True)
+            if read is not None:
+                basis = torch.einsum("bkp,kpj->bkj", own, self.pieces)
+                made_raw, norm2d = read(basis)
+            else:
+                density = self.density(own, kind)
+                table = rate * density
+                made_raw, norm2d = self._from(table, t.where, t.stray, return_norm=True)
             made = made_raw.clamp(min=1e-30)
             o = (made * grown * q).sum(-1)
             alone = torch.where(k_pos, torch.gather(silent, 1, kind), nobody)
@@ -853,9 +1199,11 @@ class _Levels:
             p = prior * s / total
             if it == rounds:
                 break
-            silent, own = self.update(own, self.count(rate, None, 1 - p, kind, norm=norm2d, of=of_j, of_sum=of_j_sum))
+            silent, own = self.update(own, self.count(rate, None, 1 - p, kind, norm=norm2d, of=of_j, of_sum=of_j_sum, work=work))
             if parent is not None:
                 copied = (copied * (parent * s + (1 - parent) * o) / total).mean(1, keepdim=True).clamp(0.01, 0.99)
+        if read is not None:
+            table = rate * basis[torch.arange(len(kind), device=kind.device)[:, None], kind]
         part = self._from(table * torch.exp(-self.x), t.where, t.stray) * torch.exp(self.first + STEP * t.where) / made
         part = (part.clamp(0, 1) * made * grown * q).sum(-1) / o.clamp(min=1e-30)
         return p.double(), (p + (1 - p) * part).double().clamp(0, 1)
@@ -1088,18 +1436,29 @@ class _Search:
             V = variants.shape[1]
             of = types.repeat_interleave(V)
             rest = parts.sum(1, keepdim=True) - parts[:, types]
-            k, rates, s, o = kind[of], tuple(v[of] for v in self.rates), s.repeat_interleave(V, 0), o.repeat_interleave(V, 0)
+            k, s, o = kind[of], s.repeat_interleave(V, 0), o.repeat_interleave(V, 0)
+            ids = types if of.device.type == "cpu" else of
+            rates = (self.rates[0][ids], *(v[of] for v in self.rates[1:]))
             t = levels.tables(rates, model["stray"], _Growth(*(v[of] for v in growth)), self._more(of, torch.as_tensor(variants.ravel(), device=of.device)), self.vague[self.g])
             pace_of, spread_of = state.pace[of], state.spread[of]
             of_k = torch.nn.functional.one_hot(k, len(levels.pieces)).to(rates[0].dtype)
             of_k_sum = of_k.sum(1)[..., None]
+            apply, work = None, None
+            if rates[0].device.type == "cpu":
+                work = rates[0].new_empty((*k.shape, levels.J))
+                apply = _variant_block(levels, rates[0], t, k, pace_of, spread_of, state.deviation,
+                                       rest, state.nobody, state.common, V, work)
             for it in range(rounds + 1):
-                mine, made_prob, norm2d, seen = levels.seen_together_contracted(
-                    rates[0], t, k, s, o, pace_of, spread_of, state.deviation, rest, state.nobody, state.common, V, keep=(keep and it == rounds)
-                )
+                if apply is not None:
+                    basis = torch.einsum("bkp,kpj->bkj", o, levels.pieces)
+                    mine, made_prob, norm2d, seen = apply(s, basis, keep and it == rounds)
+                else:
+                    mine, made_prob, norm2d, seen = levels.seen_together_contracted(
+                        rates[0], t, k, s, o, pace_of, spread_of, state.deviation, rest, state.nobody, state.common, V, keep=(keep and it == rounds)
+                    )
                 if it < rounds:
                     made = (made_prob * torch.softmax(law + seen, -1)).sum(-1)
-                    s, o = levels.update(o, levels.count(rates[0], None, made, k, norm=norm2d, of=of_k, of_sum=of_k_sum))
+                    s, o = levels.update(o, levels.count(rates[0], None, made, k, norm=norm2d, of=of_k, of_sum=of_k_sum, work=work))
             fits = torch.logsumexp(law + seen, -1).double().sum(-1).reshape(-1, V).cpu().numpy()
             prior = np.stack([_shares_law(shares, i)[v] for i, v in zip(types.tolist(), variants)])
             best = np.arange(len(fits)) * V + np.argmax(fits + prior, 1)
@@ -1436,6 +1795,34 @@ def _merge_from_counts_matrix(Y_mg_f64: torch.Tensor, state_idx: torch.Tensor, M
     return map_t[state_idx], new_id
 
 
+def _shard_sum(row: Tensor, values: Tensor, scale: Tensor, destination: Tensor,
+               columns: Tensor | None = None, states: Tensor | None = None,
+               weights: Tensor | None = None):
+    """Accumulate one complete CPU shard in the exact units of ``_added``.
+
+    Only one intermediate, the de-amplified count, has shard length. All
+    terms in the shard see the *same* unit, even across split rows. Reduce
+    the quantized integers first and convert back to double only once.
+    """
+    if not len(values):
+        return
+    terms = values.to(dtype=F64, copy=True)
+    for i in range(0, len(row), CHUNK):
+        q = slice(i, i + CHUNK)
+        terms[q].div_(scale.index_select(0, row[q]))
+        if weights is not None:
+            terms[q].mul_(weights.index_select(0, row[q]))
+    unit = _unit(torch.stack(torch.aminmax(terms)), len(terms))
+    sums = torch.zeros_like(destination, dtype=torch.long).flatten()
+    for i in range(0, len(row), CHUNK):
+        q = slice(i, i + CHUNK)
+        index = row[q].long() if states is None else (
+            states.index_select(0, row[q]) * destination.shape[1] + columns[q].long()
+        )
+        sums.scatter_add_(0, index, terms[q].div_(unit).round_().long())
+    destination.add_(sums.view_as(destination).double() * unit)
+
+
 def merge_states_by_chi2_jsd(
     mat_or_row,
     col_or_phi,
@@ -1459,6 +1846,10 @@ def merge_states_by_chi2_jsd(
         Y_mg = torch.zeros((M, G_use), dtype=torch.float64, device=mat.device)
         for r0, r1, rl, cl, vl in mat.iter_blocks():
             if rl.numel() == 0:
+                continue
+            if mat.device.type == "cpu":
+                _shard_sum(rl, vl, phi_cell[r0:r1].double(), Y_mg, cl,
+                           state_idx[r0:r1], singlet_w[r0:r1].double())
                 continue
             r_g = rl.long() + r0
             ve = (vl.double() / phi_cell[r_g].double()) * singlet_w[r_g].double()
@@ -1485,6 +1876,42 @@ merge_states_by_bic_jsd = merge_states_by_chi2_jsd
 
 
 # --------------------------------------------------------------------------- all samples
+class _CleanCSR:
+    """Emit the retained nonzeros directly, in shard and row order.
+
+    An in-memory sparse input gives an upper bound on the number of
+    survivors. Use it once, rather than storing one CSR matrix per shard
+    plus their concatenation. Drop unused trailing capacity at the end.
+    """
+    def __init__(self, mat, genes, active):
+        self.shape = (mat.n_obs, genes)
+        self.ptr = np.zeros(mat.n_obs + 1, dtype=np.int64)
+        self.data = np.empty(mat.total_nnz, dtype=np.float32)
+        dtype = np.int64 if max(*self.shape, mat.total_nnz) > np.iinfo(np.int32).max else np.int32
+        self.col = np.empty(mat.total_nnz, dtype=dtype)
+        self.active = active.astype(dtype, copy=False)
+
+    def write(self, start, end, row, gene, counts):
+        keep = counts > 0
+        if keep.all():
+            size = len(counts)
+            keep = slice(None)
+        else:
+            size = int(keep.sum())
+        first = int(self.ptr[start])
+        part = slice(first, first + size)
+        self.data[part] = counts[keep]
+        self.col[part] = self.active[gene[keep]]
+        ends = np.arange(1, end - start + 1, dtype=row.dtype)
+        self.ptr[start + 1:end + 1] = first + np.searchsorted(row[keep], ends)
+
+    def finish(self):
+        size = int(self.ptr[-1])
+        self.data.resize(size)
+        self.col.resize(size)
+        return sp.csr_matrix((self.data, self.col, self.ptr), shape=self.shape)
+
+
 def remove_ambient_rna(
     mat: RowBlockMatrix,
     phi_cell: Tensor,
@@ -1509,6 +1936,8 @@ def remove_ambient_rna(
     profile = torch.full((S, G), 1.0 / max(G, 1), dtype=torch.float32, device=device)          # where there is no soup, no gene is preferred
     chance = np.zeros(S)
     parts: list[sp.csr_matrix] = []
+    output = (_CleanCSR(mat, G_full, active_idx_np)
+              if materialize_clean and device.type == "cpu" and mat.total_nnz >= 0 else None)
     for s in range(S):
         a, b = int(sample_starts[s]), int(sample_starts[s + 1])
         if b == a:
@@ -1535,20 +1964,32 @@ def remove_ambient_rna(
             soup_molecules[a:b] = fit["soup"].float()
             endo_molecules[a:b] = (depth - soup_molecules[a:b]).clamp(min=0).float()
         for r0, r1, row, gene, x in mat.iter_row_range(a, b):
-            rows = row.long() + (r0 - a)
             kept = x.clone()
             for i in range(0, row.numel() * (fit is not None), CHUNK):
                 q = slice(i, i + CHUNK)
-                kept[q] = (x[q].double() * _clean(fit, rows[q], gene[q].long(), x[q].double() / phi[rows[q]])).float()
-            left += _added((b - a,), rows, kept.double() / phi[rows])
-            if materialize_clean:
+                rows = row[q].long() + (r0 - a)
+                kept[q] = (x[q].double() * _clean(fit, rows, gene[q].long(), x[q].double() / phi[rows])).float()
+            if device.type == "cpu":
+                local = slice(r0 - a, r1 - a)
+                _shard_sum(row, kept, phi[local], left[local])
+            else:
+                rows = row.long() + (r0 - a)
+                left += _added((b - a,), rows, kept.double() / phi[rows])
+            if output is not None:
+                output.write(r0, r1, row.numpy(), gene.numpy(), kept.numpy())
+            elif materialize_clean:
                 keep = kept > 0
                 r_np, g_np = row[keep].cpu().numpy(), active_idx_np[gene[keep].cpu().numpy()].astype(np.int32)
                 indptr = np.r_[0, np.cumsum(np.bincount(r_np, minlength=r1 - r0))]
                 parts.append(sp.csr_matrix((kept[keep].cpu().numpy(), g_np, indptr), shape=(r1 - r0, G_full)))
         removed_share[a:b] = (1 - left / depth.clamp(min=1e-300)).clamp(0, 1).float() * (depth > 0)
+    clean = None
+    if output is not None:
+        clean = output.finish()
+    elif materialize_clean:
+        clean = sp.vstack(parts, format="csr") if parts else sp.csr_matrix((N, G_full), dtype=np.float32)
     return {
-        "X_clean": sp.vstack(parts, format="csr") if materialize_clean and parts else (sp.csr_matrix((N, G_full), dtype=np.float32) if materialize_clean else None),
+        "X_clean": clean,
         "ambient_fraction": removed_share,
         "a": soup_molecules,
         "s": endo_molecules,

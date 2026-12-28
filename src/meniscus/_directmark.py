@@ -333,7 +333,7 @@ def _compile_frozen_query(plan, V):
     return scale, amplitude, axes, Bv
 
 
-def _marked_blocks(mat, phi_cell, depth, H, plan, *, transpose, slots=None, gains=None):
+def _marked_blocks(mat, phi_cell, depth, H, plan, *, transpose, slots=None, gains=None, replay=None):
     """Stream U (and optionally U.T), without expanding sparse values by rank.
 
     Entries in each row block are canonical by construction. The marked
@@ -349,22 +349,25 @@ def _marked_blocks(mat, phi_cell, depth, H, plan, *, transpose, slots=None, gain
         if not nnz:
             yield start, stop, None, None
             continue
-        marks = torch.empty(nnz, dtype=torch.float64, device=depth.device)
-        for begin in range(0, nnz, step):
-            end = min(begin + step, nnz)
-            r = row[begin:end].long() + start
-            c = col[begin:end].long()
-            x = values[begin:end].double() / phi_cell[r].double()
-            d = depth[r]
-            a = a2[c] / (a0[c] + d * a1[c]).clamp(min=1e-30)
-            gain = (H[r] * W[c]).sum(dim=1)
-            if slots is not None:
-                s = slots[r]
-                outside = s >= 0
-                Hg, Wg = gains
-                adjusted = (Hg[s.clamp_min(0)] * Wg[c]).sum(dim=1) * (1.0 + a)
-                gain = torch.where(outside, adjusted, gain)
-            marks[begin:end] = (x / d) * _logratio(x * a) * gain
+        if replay and start in replay:
+            marks = replay[start]
+        else:
+            marks = torch.empty(nnz, dtype=torch.float64, device=depth.device)
+            for begin in range(0, nnz, step):
+                end = min(begin + step, nnz)
+                r = row[begin:end].long() + start
+                c = col[begin:end].long()
+                x = values[begin:end].double() / phi_cell[r].double()
+                d = depth[r]
+                a = a2[c] / (a0[c] + d * a1[c]).clamp(min=1e-30)
+                gain = (H[r] * W[c]).sum(dim=1)
+                if slots is not None:
+                    s = slots[r]
+                    outside = s >= 0
+                    Hg, Wg = gains
+                    adjusted = (Hg[s.clamp_min(0)] * Wg[c]).sum(dim=1) * (1.0 + a)
+                    gain = torch.where(outside, adjusted, gain)
+                marks[begin:end] = (x / d) * _logratio(x * a) * gain
         if transpose:
             fwd, rev = _build_int32_csr_pair(row, col, marks, stop - start, mat.n_vars, assume_row_sorted=True)
         else:
@@ -449,9 +452,17 @@ def directmark_rate_svd(
     # M = (U - 1 mu.T - H_c B) diag(w). The sparse term U is independent
     # of w; its transposed layout is needed for both the Gram term and SVD.
     cache = [] if _operator_fits(mat) else None
+    # Where the two sparse layouts would exceed a column sort's workspace,
+    # the CPU can still retain just the ordered marks. Shard boundaries and
+    # coordinates come from the same immutable, in-memory matrix on every pass.
+    replay = {}
+    room = 48 * mat.max_block_nnz if device.type == "cpu" and mat.total_nnz >= 0 else 0
     for r0, r1, fwd, rev in _marked_blocks(mat, phi_cell, d_eff, H, plan, transpose=True):
         if cache is not None:
             cache.append((r0, r1, fwd, rev))
+        elif room and fwd is not None and fwd.values().nbytes <= room:
+            replay[r0] = fwd.values().detach()
+            room -= replay[r0].nbytes
         if fwd is not None:
             # The transposed operator already groups marks by gene.
             if rev.is_cuda:
@@ -481,7 +492,7 @@ def directmark_rate_svd(
     def blocks(transpose):
         if cache is not None:
             return cache
-        return _marked_blocks(mat, phi_cell, d_eff, H, plan, transpose=transpose)
+        return _marked_blocks(mat, phi_cell, d_eff, H, plan, transpose=transpose, replay=replay)
 
     def mv(V_in: torch.Tensor) -> torch.Tensor:
         Vd = V_in.double()
@@ -513,7 +524,7 @@ def directmark_rate_svd(
     Z_k = mv(V_k)
     S_k = torch.linalg.norm(Z_k.double(), dim=0).clamp(min=1e-12).float()
     U_k = Z_k / S_k[None, :]
-    del cache
+    del cache, replay
     plan["H_mean"] = H_mean
     plan["mu_w"] = mu_w
     plan["w_e"] = w_e

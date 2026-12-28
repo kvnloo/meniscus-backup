@@ -2,6 +2,13 @@
 
 All notable changes to Meniscus (`meniscus-sc`).
 
+## v0.18.0 (2026-12-28)
+
+- **Zero-dependency bit-exact megascale CPU engine (`_ambient.py`, `_spectral.py`, `_doublet.py`, `_flow.py`, `_alignment.py`, `_directmark.py`, `model.py`):**
+  - Same-host paired 8-thread CPU (`c3d-standard-60`, 8 threads) speedups with 100.000% SHA-256 bit-exact outputs: `300k x 4,096` (`329.2M` nnz) `1346.63 s -> 754.75 s` (`1.78x`, RSS `10.416 -> 10.199 GiB`), 8-channel `119k x 4,096` (`130.8M` nnz) `1864.61 s -> 1091.37 s` (`1.71x`), `100k x 4,096` `593.39 -> 421.49 s` (RSS `6.337 -> 5.556 GiB`), `wide 4k x 20k` `235.14 -> 151.54 s` (`-1,495.7 MB` RSS), and `6-type 4k x 2k` `138.73 -> 73.06 s` (`1.90x`, `-1,589.7 MB` RSS).
+  - Reuses bounded CPU rate-mark replay (`48 * max_block_nnz`), exact ragged count tables & streaming peer likelihoods, direct sorted `_CleanCSR` output materialization, unique-depth-row gain banks, bounded CPU residual mark caches, packed CPU k-NN & scratch-reused LLR scoring, and zero-allocation centroid updates (`0` new dependencies, `0` new open statistical constants).
+- **GPU parity, atlas VRAM & cleanup:** Verified `0.0000` delta across all 15 open doublet cohorts, 6 ambient tissues, 6 `3x`-thinning cohorts, Kang, MCV, and all 5 null classes on same-container paired L40S runs, with lower peak VRAM on `119k 8-ch` (`8.08 -> 7.49 GB`) and `Perez 111k` (`6.37 -> 5.79 GB`, `139.55 -> 135.08 s`), removed unused `tau0` in `_occupancy._AsymDepth`, restored verbatim historical `v0.16.0` Prior Release Highlights rows in `README.md`, and verified `242 / 242` tests passing across both PyTorch 2.16 and PyTorch 2.8.
+
 ## v0.17.0 (2026-12-28)
 
 - **Bounded sparse GPU/CPU storage (`_doublet.py`, `_ambient.py`, `_spectral.py`):** Replaced dense transient presence and doublet scratch buffers with tiled sparse reductions and ordered segment totals, slashing 6-tissue mean combined Host `VmHWM` + physical NVML peak VRAM from `16.725 -> 12.605 GiB` (`-4.120 GiB`, de novo) and `16.956 -> 12.783 GiB` (`-4.173 GiB`, empty) — including SC3 `33.581 -> 20.469 GiB` (`-13.112 GiB`), 20k PBMC `20.746 -> 14.791 GiB` (`-5.955 GiB`), HMEC-orig `31.002 -> 22.410 GiB` (`-8.592 GiB`), and All-15 doublet panel wall `295.36 -> 281.40s` (`-13.96s`).

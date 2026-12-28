@@ -28,20 +28,39 @@ def fast_kmeans_anchors(Z: torch.Tensor, M_target: int, seed: int = 0, n_tries: 
 
     c_idx = torch.empty(M, dtype=torch.long, device=device)
     c_idx[0] = torch.nonzero(z_norm2 == z_norm2.min(), as_tuple=False)[0, 0]
-    min_d2 = ((Zr - Zr[c_idx[0]]) ** 2).sum(dim=1).clamp(min=0.0)
+    # Reuse the complete row-major difference table for all farthest-point
+    # steps. Compute the same subtract, square, sum and tie rule on all rows.
+    delta = torch.empty_like(Zr) if device.type == "cpu" else None
+
+    def squared(index):
+        diff = torch.sub(Zr, Zr[index], out=delta)
+        return diff.square_().sum(dim=1).clamp_(min=0.0)
+
+    min_d2 = squared(c_idx[0])
     for m in range(1, M):
         c_idx[m] = torch.nonzero(min_d2 == min_d2.max(), as_tuple=False)[0, 0]
-        d2_new = ((Zr - Zr[c_idx[m]]) ** 2).sum(dim=1).clamp(min=0.0)
-        min_d2 = torch.minimum(min_d2, d2_new)
+        min_d2 = torch.minimum(min_d2, squared(c_idx[m]))
+    del delta
 
     C = Zr[c_idx].clone()
     assign = torch.empty(N, dtype=torch.long, device=device)
     prev_assign: torch.Tensor | None = None
+    # Preserve every matrix and reduction shape: even moving the last
+    # partial rows to another multiplication can change subsequent choices.
+    if device.type == "cpu":
+        cross = C.new_empty((min(N, 65536), M))
+        square = torch.empty_like(cross)
+        mask = C.new_empty((min(N, 8192), M))
     for _ in range(n_lloyd):
         c_norm2 = (C * C).sum(dim=1)[None, :]
         for s0 in range(0, N, 65536):
             e0 = min(N, s0 + 65536)
-            d2 = (z_norm2[s0:e0, None] + c_norm2 - 2.0 * (Zr[s0:e0] @ C.T)).clamp(min=0.0)
+            if device.type == "cpu":
+                dot = torch.mm(Zr[s0:e0], C.T, out=cross[:e0 - s0])
+                d2 = torch.add(z_norm2[s0:e0, None], c_norm2, out=square[:e0 - s0])
+                d2.sub_(dot.mul_(2.)).clamp_(min=0.)
+            else:
+                d2 = (z_norm2[s0:e0, None] + c_norm2 - 2.0 * (Zr[s0:e0] @ C.T)).clamp(min=0.0)
             assign[s0:e0] = torch.argmin(d2, dim=1)
         if prev_assign is not None and torch.equal(assign, prev_assign):
             break
@@ -51,7 +70,10 @@ def fast_kmeans_anchors(Z: torch.Tensor, M_target: int, seed: int = 0, n_tries: 
         _m_ids = torch.arange(M, device=device)
         for _s0 in range(0, N, 8192):
             _e0 = min(_s0 + 8192, N)
-            _I = (assign[_s0:_e0, None] == _m_ids[None, :]).double()
+            if device.type == "cpu":
+                _I = torch.eq(assign[_s0:_e0, None], _m_ids[None, :], out=mask[:_e0 - _s0])
+            else:
+                _I = (assign[_s0:_e0, None] == _m_ids[None, :]).double()
             new_C += _I.T @ Zr[_s0:_e0]
             cnts += _I.sum(dim=0)
         ne = cnts > 0

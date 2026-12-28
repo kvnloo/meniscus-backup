@@ -25,6 +25,56 @@ def _clock(n: torch.Tensor, F: torch.Tensor, R: float) -> torch.Tensor:
     return torch.where(pos, (val / R) * torch.log1p(R / safe), torch.zeros_like(val))
 
 
+def _event_gain(bank, amp, h, row, col):
+    if bank is None:
+        return (amp[col] * h[row]).sum(1)
+    table, ids = bank
+    return table[ids[row], col]
+
+
+def _gain_bank(mat, amp, *inputs):
+    """Dot products once per distinct depth response, never per rounded depth.
+
+    The entire coefficient row is the key. This includes any scalar-tail
+    differences in the two exposure transforms. Keep no more entries than
+    the original sparse traversal, bounded by one column-sort workspace.
+    Every stored value uses the same contiguous dot product as an event.
+    """
+    fallback = (None,) * len(inputs)
+    if mat.device.type != "cpu" or mat.total_nnz <= 0:
+        return fallback
+    import numpy as np
+    n, rank = inputs[0].shape
+    g, count = len(amp), n * len(inputs)
+    # Keep the keys (plus a row id each) within one input shard. Unknown
+    # sizes, singleton projections and very sparse tables stay eventwise.
+    work = len(inputs) * mat.total_nnz
+    if not n or not rank or not g or count * (rank + 1) > mat.max_block_nnz or g > work:
+        return fallback
+    rows = torch.cat(inputs) if len(inputs) > 1 else inputs[0].contiguous()
+    key = np.dtype(("V", rank * rows.element_size()))
+    address = rows.numpy().view(key).reshape(-1)
+    _, index, inverse = np.unique(address, return_index=True, return_inverse=True)
+    size = len(index) * g
+    if size > work or size * amp.element_size() + inverse.nbytes > 48 * mat.max_block_nnz:
+        return fallback
+    profile = rows[torch.from_numpy(index)]
+    ids = torch.from_numpy(inverse.reshape(-1)).split(n)
+    del rows, address, index
+    gain = amp.new_empty((len(profile), g))
+    genes = max(1, min(g, (1 << 22) // rank))
+    extent = max(1, (1 << 22) // (rank * genes))
+    amp = amp.contiguous()
+    for i in range(0, len(profile), extent):
+        part = slice(i, i + extent)
+        for j in range(0, g, genes):
+            col = slice(j, j + genes)
+            product = amp[None, col, :] * profile[part, None, :]
+            gain[part, col] = product.reshape(-1, rank).sum(1).view(len(profile[part]), -1)
+            del product
+    return tuple((gain, key) for key in ids)
+
+
 def fit_acquisition_flow(
     mat: RowBlockMatrix,
     phi_cell: torch.Tensor,
@@ -83,6 +133,7 @@ def fit_acquisition_flow(
 
     ref, h_now, d_now = _factors(n_t)
     other, h_past, d_past = _factors((n_t - 1.0).clamp_min(0.0))
+    now, past = _gain_bank(mat, amp, h_now, h_past)
 
     z_acc = torch.zeros((N, K), dtype=torch.float64, device=device)
     a_acc = torch.zeros((N, K), dtype=torch.float64, device=device)
@@ -121,14 +172,13 @@ def fit_acquisition_flow(
                     r_g = r0 + ra + rl_s[s0:s1]
                     c_g = cl_s[s0:s1].long()
                     u = vl_s[s0:s1].double() * inv_g
-                    Gc = amp[c_g]
                     Fg = F_all[r_g]
                     dn = d_now[r_g]
                     dp = d_past[r_g]
                     rn = R / (Fg * dn)
                     rp = R / (Fg * dp)
-                    gn = (Gc * h_now[r_g]).sum(1) * (1.0 + R / dn) / R
-                    gp = (Gc * h_past[r_g]).sum(1) * (1.0 + R / dp) / R
+                    gn = _event_gain(now, amp, h_now, r_g, c_g) * (1.0 + R / dn) / R
+                    gp = _event_gain(past, amp, h_past, r_g, c_g) * (1.0 + R / dp) / R
                     val = gn * torch.log1p(u * rn)
                     raw_v[s0:s1] = val
                     diff_v[s0:s1] = val - gp * torch.log1p(u * rp)
@@ -235,6 +285,8 @@ def project_acquisition_flow_frozen(
     H = _all_depth_coordinates(d, scale, len(B_u))
     h_now = _linear_fixed(H, axes) if axes is not None else H
     ref = offset + _linear_fixed(H, B_u)
+    del H
+    now, = _gain_bank(mat, amp, h_now)
 
     z_acc = torch.zeros((N, K), dtype=torch.float64, device=device)
     slab_nnz = 4_000_000
@@ -268,7 +320,7 @@ def project_acquisition_flow_frozen(
                     u = vl_s[s0:s1].double()
                     dn = d[r_g]
                     rn = R / (F_all[r_g] * dn)
-                    gn = (amp[c_g] * h_now[r_g]).sum(1) * (1.0 + R / dn) / R
+                    gn = _event_gain(now, amp, h_now, r_g, c_g) * (1.0 + R / dn) / R
                     raw_v[s0:s1] = gn * torch.log1p(u * rn)
                 ns = rb - ra
                 ptr_s = (ptr_full[ra : rb + 1] - p0).to(torch.int32)

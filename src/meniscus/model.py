@@ -788,6 +788,15 @@ class Meniscus:
             doublet_prob = dbl["doublet_prob"]
             singlet_w = (1.0 - doublet_prob).clamp(min=0.05)
 
+            def rate_embedding():
+                return directmark_rate_svd(
+                    mat, phi_cell, L_eff, spec_raw["L_ref"], spec_raw["gene_weight"], K_star, device, seed=self.seed, mode="observed"
+                )
+
+            # The rate embedding depends on raw counts, not the ambient estimate.
+            # On CPU release the projected marks before materializing clean counts.
+            spec_rate = rate_embedding() if device.type == "cpu" else None
+
             # 5. Cached Harmonic-JSD Lineage Hurdle-NB Sparse Ambient Decontamination (per physical capture channel)
             Z_for_amb = (
                 batch_unique_safe_align(spec_raw["Z"], b_idx, singlet_w, B, n_rounds=3, seed=self.seed)
@@ -806,9 +815,8 @@ class Meniscus:
             #    by zero-constant Smyth-2004 gene weights) + Cross-Batch Alignment (decoupled from Z_snr above
             #    so rare-lineage detection and doublet calibration keep homoskedastic SNR while X_meniscus,
             #    transform(), integration, denoise(), and downstream tools get depth-invariant geometry).
-            spec_rate = directmark_rate_svd(
-                mat, phi_cell, L_eff, spec_raw["L_ref"], spec_raw["gene_weight"], K_star, device, seed=self.seed, mode="observed"
-            )
+            if spec_rate is None:
+                spec_rate = rate_embedding()
             spec_raw["Z"] = spec_rate["Z"]
             spec_raw["U"] = spec_rate["U"]
             spec_raw["S"] = spec_rate["S"]
