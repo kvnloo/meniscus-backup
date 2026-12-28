@@ -677,6 +677,32 @@ class Meniscus:
         phi_cell = phi_s[s_idx]
 
         def _run_spectral(phi_c, th_in, *, compute_null, K_fixed):
+            if N_full < 2 or G_act < 2:
+                L_triv = torch.zeros(N_full, dtype=torch.float32, device=device)
+                for _r0, _r1, _rl, _cl, _vl in mat.iter_blocks():
+                    if _rl.numel() > 0:
+                        L_triv[_r0:_r1].scatter_add_(0, _rl.long(), _vl / phi_c[_r0:_r1][_rl.long()])
+                return {
+                    "Z": torch.empty((N_full, 0), dtype=torch.float32, device=device),
+                    "U": torch.empty((N_full, 0), dtype=torch.float32, device=device),
+                    "S": torch.empty(0, dtype=torch.float32, device=device),
+                    "V": torch.empty((G_act, 0), dtype=torch.float32, device=device),
+                    "cm_w": torch.zeros(G_act, dtype=torch.float32, device=device),
+                    "w_g": torch.zeros(G_act, dtype=torch.float32, device=device),
+                    "p_glob": torch.full((G_act,), 1.0 / max(G_act, 1), dtype=torch.float32, device=device),
+                    "th_med": 10.0,
+                    "L": L_triv.clamp(min=1.0),
+                    "L_ref": float(L_triv.clamp(min=1.0).median().item()) if N_full > 0 else 1.0,
+                    "K_star": 0,
+                    "K_raw": 0,
+                    "tau_null": 0.0,
+                    "gene_weight": torch.zeros(G_act, dtype=torch.float32, device=device),
+                    "gene_significance": torch.zeros(G_act, dtype=torch.float32, device=device),
+                    "gene_amplitude": torch.zeros(G_act, dtype=torch.float32, device=device),
+                    "gene_within_batch_share": torch.zeros(G_act, dtype=torch.float32, device=device),
+                    "n_selected_genes": 0,
+                    "emb_mode": "asinh_pearson",
+                }
             if mat_occ is not None:
                 st_sub = anscombe_nb_svd(
                     mat_occ, phi_c[occ_keep_t], b_occ, B, th_in,
@@ -800,7 +826,6 @@ class Meniscus:
                     else:
                         spec_raw["Z"] = _z_fl_stat
                     spec_raw["flow_state"] = _fl_st
-                self._query_response_ = _fl_comp
             if B > 1:
                 Z_final_ord, self.align_state_ = batch_unique_safe_align(
                     spec_raw["Z"], b_idx, singlet_w, B, n_rounds=10, seed=self.seed, return_state=True
@@ -822,11 +847,13 @@ class Meniscus:
             doublet_prob = doublet_prob[inv_t]
             dbl_log_bf = dbl["log_bf"][inv_t]
             rho_i = amb["ambient_fraction"][inv_t].detach().cpu().numpy().astype(np.float32)
+            occ_w_out = occ_w_np[s_inv_order].astype(np.float32)
             X_clean = amb["X_clean"][s_inv_order].tocsr() if amb["X_clean"] is not None else None
         else:
             Z_final = Z_final_ord
             dbl_log_bf = dbl["log_bf"]
             rho_i = amb["ambient_fraction"].detach().cpu().numpy().astype(np.float32)
+            occ_w_out = occ_w_np.astype(np.float32)
             X_clean = amb["X_clean"]
 
         if X_clean is not None:
@@ -884,6 +911,79 @@ class Meniscus:
         self.has_latent_structure_ = has_latent_structure
         self.M_lin_ = amb["M_lin"]
         self.Z_ref_ = Z_final.detach()
+        self._ood_ref_state_ = None
+        if K_star > 0 and N_full >= 4:
+            k_loc = min(15, N_full - 1)
+            self_pos_r = torch.arange(N_full, dtype=torch.long, device=device)
+            ivf_z_tmp = build_ivf_index(self.Z_ref_, seed=self.seed) if N_full > 50_000 else None
+            d_loc_z, _ = gpu_batched_knn(self.Z_ref_, self.Z_ref_, k=k_loc, self_ref_pos=self_pos_r, ivf_index=ivf_z_tmp)
+            d_ref_local = d_loc_z.mean(dim=1).clamp(min=1e-6)
+            if B > 1 and spec_raw.get("Z") is not None:
+                Z_raw_f = spec_raw["Z"].detach()
+                ivf_r_tmp = build_ivf_index(Z_raw_f, seed=self.seed) if N_full > 50_000 else None
+                d_loc_raw, _ = gpu_batched_knn(Z_raw_f, Z_raw_f, k=k_loc, self_ref_pos=self_pos_r, ivf_index=ivf_r_tmp)
+                d_raw_ref_local = d_loc_raw.mean(dim=1).clamp(min=1e-6)
+            else:
+                d_raw_ref_local = d_ref_local
+
+            Z_ood_src = (spec_raw["Z"].detach()[s_order] if s_order is not None else spec_raw["Z"].detach()) if (B > 1 and spec_raw.get("Z") is not None) else Z_final_ord
+            M_ood = min(32, max(2, (int(K_star) + 2) * min(B, 4)), max(2, N_full // 15))
+            c_ood_ord = fast_kmeans_anchors(Z_ood_src, M_ood, seed=self.seed)
+            Y_ood = torch.zeros((M_ood, G_act), dtype=torch.float64, device=device)
+            L_ref_tot_ord = torch.zeros(N_full, dtype=torch.float64, device=device)
+            for _r0, _r1, _rl, _cl, _vl in mat.iter_blocks():
+                if _rl.numel() == 0:
+                    continue
+                _rg = _rl.long() + _r0
+                _vd = _vl.double()
+                L_ref_tot_ord.scatter_add_(0, _rg, _vd)
+                Y_ood.view(-1).scatter_add_(0, c_ood_ord[_rg] * G_act + _cl.long(), _vd)
+            c_sum = Y_ood.sum(dim=1)
+            keep_c = c_sum > 0.0
+            P_ref_k = (Y_ood[keep_c] / c_sum[keep_c, None].clamp_min(1.0)).float()
+            M_keep = int(P_ref_k.shape[0])
+            sqrt_P_k = torch.sqrt(P_ref_k.clamp(min=0.0))
+            bc_ref = torch.zeros((N_full, M_keep), dtype=torch.float32, device=device)
+            for _r0, _r1, _rl, _cl, _vl in mat.iter_blocks():
+                _nb = int(_rl.numel())
+                if _nb == 0:
+                    continue
+                for _p0 in range(0, _nb, 1_000_000):
+                    _p1 = min(_nb, _p0 + 1_000_000)
+                    _rg = _rl[_p0:_p1].long() + _r0
+                    _sw = torch.sqrt((_vl[_p0:_p1].double() / L_ref_tot_ord[_rg].clamp_min(1.0)).clamp(min=0.0)).float()
+                    bc_ref.index_add_(0, _rg, _sw[:, None] * sqrt_P_k[:, _cl[_p0:_p1].long()].T)
+            k_best_r = torch.argmax(bc_ref, dim=1)
+            bc_best_r = bc_ref[torch.arange(N_full, device=device), k_best_r].clamp(0.0, 1.0)
+            L_eff_r = (L_ref_tot_ord / phi_cell.double().clamp_min(1e-6)).clamp_min(1.0).float()
+            e_pois_r = torch.empty(N_full, dtype=torch.float32, device=device)
+            for _s0 in range(0, N_full, 2048):
+                _e0 = min(N_full, _s0 + 2048)
+                _pk = P_ref_k[k_best_r[_s0:_e0]]
+                _le = L_eff_r[_s0:_e0, None]
+                e_pois_r[_s0:_e0] = (_pk / (8.0 * _le * _pk + 1.0)).sum(dim=1)
+            h_ex_r = (1.0 - bc_best_r) - e_pois_r
+            h_med_k = torch.zeros(M_keep, dtype=torch.float32, device=device)
+            h_mad_k = torch.full((M_keep,), 0.02, dtype=torch.float32, device=device)
+            g_mad = float((torch.median(torch.abs(h_ex_r - torch.median(h_ex_r))) * 1.4826).clamp(min=0.005).item())
+            for _km in range(M_keep):
+                _mk = k_best_r == _km
+                if int(_mk.sum().item()) >= 5:
+                    _hv = h_ex_r[_mk]
+                    _hm = torch.median(_hv)
+                    h_med_k[_km] = _hm
+                    h_mad_k[_km] = (torch.median(torch.abs(_hv - _hm)) * 1.4826).clamp(min=max(0.005, 0.25 * g_mad))
+                else:
+                    h_med_k[_km] = torch.median(h_ex_r)
+                    h_mad_k[_km] = max(0.005, g_mad)
+            self._ood_ref_state_ = {
+                "d_ref_local": d_ref_local.detach(),
+                "d_raw_ref_local": d_raw_ref_local.detach(),
+                "P_ref_k": P_ref_k.detach(),
+                "h_med_k": h_med_k.detach(),
+                "h_mad_k": h_mad_k.detach(),
+            }
+            del Y_ood, sqrt_P_k, bc_ref, d_loc_z
         self.batch_idx_fit_ = batch_idx_np
         self.batch_label_map_ = batch_lmap
         self.sample_idx_fit_ = sample_idx_np
@@ -895,16 +995,44 @@ class Meniscus:
         self._ivf_z_ref_ = None
         self.fitted_ = True
 
+        self.occupancy_ = occ_w_out
         Z_np = Z_final.detach().cpu().numpy().astype(np.float32)
         dbl_prob_np = doublet_prob.detach().cpu().numpy().astype(np.float32)
         dbl_score_np = dbl_log_bf.detach().cpu().numpy().astype(np.float32)
         pred_dbl_np = dbl_prob_np >= 0.5
+        n_raw_bc = int(len(rho_i))
+        n_occ_bc = int(np.sum(occ_w_out >= 0.5))
+        n_emp_bc = int(n_raw_bc - n_occ_bc)
+        if occ_active and n_raw_bc > 0 and (n_emp_bc / float(n_raw_bc)) >= 0.05:
+            warnings.warn(
+                f"Meniscus detected {n_emp_bc:,} / {n_raw_bc:,} ({100.0 * n_emp_bc / n_raw_bc:.1f}%) likely empty barcodes "
+                "(see obs['meniscus_occupancy'] / 'occupancy_weights'); spectral and doublet calibration focused on occupied droplets.",
+                UserWarning,
+                stacklevel=3,
+            )
+        n_dbl_removed = int(np.sum(pred_dbl_np))
+        tot_umi_f64 = float(np.sum(cell_totals.astype(np.float64)))
+        amb_umi_frac = float(np.sum(rho_i.astype(np.float64) * cell_totals.astype(np.float64)) / max(tot_umi_f64, 1.0))
+
+        # Reactive Merkle provenance (< 1 ms, zero extra matrix pass, HDF5-safe strings)
+        up_prov = ""
+        if is_ad:
+            v_uns = adata.uns.get("vernier")
+            if isinstance(v_uns, dict) and isinstance(v_uns.get("provenance_sha256"), str):
+                up_prov = v_uns["provenance_sha256"]
+            elif isinstance(adata.uns.get("provenance_sha256"), str):
+                up_prov = adata.uns["provenance_sha256"]
+        from . import __version__ as _meniscus_ver
+        _nnz_prov = int(X_src.nnz) if sp.issparse(X_src) else int(n_raw_bc * G_full)
+        _prov_payload = f"{up_prov}|meniscus:{_meniscus_ver}|{N_full}x{G_full}:{_nnz_prov}:{tot_umi_f64:.6f}|{n_occ_bc}|{n_dbl_removed}|{amb_umi_frac:.8f}"
+        meniscus_prov = hashlib.sha256(_prov_payload.encode("utf-8")).hexdigest()
 
         if is_ad and not is_backed:
             adata.obsm["X_meniscus"] = Z_np
             if X_clean is not None:
                 adata.layers["meniscus_clean"] = X_clean
             adata.obs["meniscus_ambient_fraction"] = rho_i
+            adata.obs["meniscus_occupancy"] = occ_w_out
             adata.obs["meniscus_doublet_prob"] = dbl_prob_np
             adata.obs["meniscus_predicted_doublet"] = pred_dbl_np
             adata.obs["meniscus_doublet_score"] = dbl_score_np
@@ -914,9 +1042,6 @@ class Meniscus:
             adata.var["meniscus_gene_amplitude"] = gene_amp_full
             adata.var["meniscus_gene_within_batch_share"] = gene_fwin_full
             adata.var["meniscus_gene_svd_scale"] = gene_svd_scale_full
-            n_raw_bc = int(len(rho_i))
-            n_dbl_removed = int(np.sum(pred_dbl_np))
-            amb_umi_frac = float(np.sum(rho_i.astype(np.float64) * cell_totals.astype(np.float64)) / max(float(np.sum(cell_totals.astype(np.float64))), 1.0))
             adata.uns["meniscus"] = {
                 "K_star": int(K_star),
                 "K_raw": int(K_raw),
@@ -927,9 +1052,12 @@ class Meniscus:
                 "phi_s": self.phi_s_.tolist(),
                 "pi_d_batch": dbl["pi_d_batch"].detach().cpu().numpy().tolist(),
                 "n_raw_barcodes": n_raw_bc,
+                "n_occupied_barcodes": n_occ_bc,
                 "n_called_singlets": int(n_raw_bc - n_dbl_removed),
                 "n_doublets_removed": n_dbl_removed,
                 "ambient_umi_frac": amb_umi_frac,
+                "upstream_provenance_sha256": up_prov,
+                "meniscus_provenance_sha256": meniscus_prov,
             }
             return adata
 
@@ -937,6 +1065,7 @@ class Meniscus:
             "Z": Z_np,
             "X_clean": X_clean,
             "ambient_fraction": rho_i,
+            "occupancy_weights": occ_w_out,
             "doublet_prob": dbl_prob_np,
             "predicted_doublet": pred_dbl_np,
             "doublet_log_bf": dbl_score_np,
@@ -954,10 +1083,13 @@ class Meniscus:
             "has_latent_structure": bool(has_latent_structure),
             "n_selected_genes": int(spec_raw["n_selected_genes"]),
             "M_lin": int(amb["M_lin"]),
-            "n_raw_barcodes": int(len(rho_i)),
-            "n_called_singlets": int(len(rho_i) - int(np.sum(pred_dbl_np))),
-            "n_doublets_removed": int(np.sum(pred_dbl_np)),
-            "ambient_umi_frac": float(np.sum(rho_i.astype(np.float64) * cell_totals.astype(np.float64)) / max(float(np.sum(cell_totals.astype(np.float64))), 1.0)),
+            "n_raw_barcodes": n_raw_bc,
+            "n_occupied_barcodes": n_occ_bc,
+            "n_called_singlets": int(n_raw_bc - n_dbl_removed),
+            "n_doublets_removed": n_dbl_removed,
+            "ambient_umi_frac": amb_umi_frac,
+            "upstream_provenance_sha256": up_prov,
+            "meniscus_provenance_sha256": meniscus_prov,
         }
 
     def transform(
@@ -1028,32 +1160,61 @@ class Meniscus:
         n_act = mat_q.n_vars
 
         def _estimate_per_cell_phi(mat_sub: RowBlockMatrix) -> torch.Tensor:
-            # Self-contained scale-invariant per-cell PCR amplification factor from low-expected-count NB Fano
-            # fixed-point: on genes with mu_eff = (L_i / phi_i) * p_glob_g <= 0.5,
-            # E[X^2] / E[X * (1 + mu_eff*(1 + 1/th))] = phi_i.
             n_sub = mat_sub.n_obs
-            p_glob_ref = self.spec_state_["p_glob"].double()
-            th_ref = max(float(self.spec_state_["th_med"]), 1.0)
+            phi_init = max(1.0, float(np.median(self.phi_s_))) if len(self.phi_s_) > 0 else 1.0
+            if n_sub == 0:
+                return torch.ones(0, dtype=torch.float32, device=device)
+            ood_st = getattr(self, "_ood_ref_state_", None)
+            P_k = ood_st["P_ref_k"] if (ood_st is not None and "P_ref_k" in ood_st) else self.spec_state_["p_glob"][None, :]
+            sqrt_Pk = torch.sqrt(P_k.clamp(min=0.0))
+            th = max(float(self.spec_state_.get("th_med", 10.0)), 1.0)
             L_raw_sub = torch.zeros(n_sub, dtype=torch.float64, device=device)
+            n_det_sub = torch.zeros(n_sub, dtype=torch.float32, device=device)
             for r0, r1, rl, cl, vl in mat_sub.iter_blocks():
                 if rl.numel() > 0:
-                    L_raw_sub.scatter_add_(0, rl.long() + r0, vl.double())
-            phi_c = torch.ones(n_sub, dtype=torch.float64, device=device)
-            for _ in range(5):
-                num_f = torch.zeros(n_sub, dtype=torch.float64, device=device)
-                den_f = torch.zeros(n_sub, dtype=torch.float64, device=device)
-                for r0, r1, rl, cl, vl in mat_sub.iter_blocks():
-                    if rl.numel() == 0:
-                        continue
-                    rg, cs, vd = rl.long() + r0, cl.long(), vl.double()
-                    mu_eff = (L_raw_sub[rg] / phi_c[rg]) * p_glob_ref[cs]
-                    mk = mu_eff <= 0.5
-                    if mk.any():
-                        r_m, v_m, mu_m = rg[mk], vd[mk], mu_eff[mk]
-                        num_f.scatter_add_(0, r_m, v_m * v_m)
-                        den_f.scatter_add_(0, r_m, v_m * (1.0 + mu_m * (1.0 + 1.0 / th_ref)))
-                phi_c = torch.where(den_f > 0.0, (num_f / den_f.clamp(min=1.0)).clamp(min=1.0), phi_c)
-            return phi_c.float()
+                    rg = rl.long() + r0
+                    L_raw_sub.scatter_add_(0, rg, vl.double())
+                    n_det_sub.scatter_add_(0, rg, (vl > 0).float())
+            # Slabbed (<= 1M nnz) scale-invariant Hellinger nearest reference cluster
+            bc_sub = torch.zeros((n_sub, int(P_k.shape[0])), dtype=torch.float32, device=device)
+            for r0, r1, rl, cl, vl in mat_sub.iter_blocks():
+                nb = int(rl.numel())
+                if nb == 0:
+                    continue
+                for p0 in range(0, nb, 1_000_000):
+                    p1 = min(nb, p0 + 1_000_000)
+                    rg = rl[p0:p1].long() + r0
+                    sw = torch.sqrt((vl[p0:p1].double() / L_raw_sub[rg].clamp_min(1.0)).clamp(min=0.0)).float()
+                    bc_sub.index_add_(0, rg, sw[:, None] * sqrt_Pk[:, cl[p0:p1].long()].T)
+            k_cell = torch.argmax(bc_sub, dim=1)
+            del bc_sub, sqrt_Pk
+
+            # Vectorized 16-step bisection solving E[N_det | phi] == N_det_i under NB(L_raw * P_k* / phi, th_med):
+            # strictly monotone unique root, exact scale equivariance phi(c * x) == c * phi(x) for all c >= 1.
+            phi_out = torch.full((n_sub,), phi_init, dtype=torch.float32, device=device)
+            L_f32 = L_raw_sub.float()
+            for s0 in range(0, n_sub, 1024):
+                e0 = min(n_sub, s0 + 1024)
+                pk_s = P_k[k_cell[s0:e0]]
+                m_ig = L_f32[s0:e0, None] * pk_s
+                nd_s = n_det_sub[s0:e0]
+                lo = torch.zeros(e0 - s0, dtype=torch.float32, device=device)
+                hi = torch.full((e0 - s0,), 12.0, dtype=torch.float32, device=device)
+                for _ in range(16):
+                    mid = 0.5 * (lo + hi)
+                    inv_sc = torch.exp2(-mid) / th
+                    e_det = (1.0 - torch.pow(1.0 + m_ig * inv_sc[:, None], -th)).sum(dim=1)
+                    go_up = e_det > nd_s
+                    lo = torch.where(go_up, mid, lo)
+                    hi = torch.where(go_up, hi, mid)
+                phi_est = torch.exp2(0.5 * (lo + hi)).clamp(min=1.0)
+                phi_out[s0:e0] = torch.where(nd_s > 0.0, phi_est, torch.full_like(phi_est, phi_init))
+            return phi_out
+
+        def _unlabeled_phi(mat_sub: RowBlockMatrix) -> torch.Tensor:
+            if (not unseen_batch) and len(self.phi_s_) == 1:
+                return torch.full((mat_sub.n_obs,), float(self.phi_s_[0]), dtype=torch.float32, device=device)
+            return _estimate_per_cell_phi(mat_sub)
 
         # Resolve per-cell PCR amplification factor phi_q so asinh-NB-Pearson projection matches fit() molecule scale:
         #   1) Known sample/batch labels -> fitted phi_s_/phi_b_ (unseen labels per sample; missing labels per cell);
@@ -1159,11 +1320,9 @@ class Meniscus:
             if np.any(missing_mask):
                 m_idx = np.flatnonzero(missing_mask)
                 mat_m = RowBlockMatrix(X_src, device=device, active_genes=self.active_genes_, row_order=m_idx)
-                phi_q[torch.as_tensor(m_idx, dtype=torch.long, device=device)] = _estimate_per_cell_phi(mat_m)
-        elif not unseen_batch and len(self.phi_s_) == 1:
-            phi_q.fill_(float(self.phi_s_[0]))
+                phi_q[torch.as_tensor(m_idx, dtype=torch.long, device=device)] = _unlabeled_phi(mat_m)
         else:
-            phi_q = _estimate_per_cell_phi(mat_q)
+            phi_q = _unlabeled_phi(mat_q)
 
         if self.spec_state_.get("emb_mode") == "rate_log1p" and self.spec_state_.get("dm_plan") is not None:
             L_q = torch.zeros(mat_q.n_obs, dtype=torch.float64, device=device)
@@ -1230,25 +1389,80 @@ class Meniscus:
                     e0 = min(Z_qu.shape[0], s0 + 2048)
                     Z_shift[s0:e0] = (w_loc[s0:e0, :, None] * delta_ref[nbr_raw[s0:e0]]).sum(dim=1)
                 Z_q[u_idx_t] = Z_qu + Z_shift
-                ood_t[u_idx_t] = d_qu.mean(dim=1)
+                ood_st = getattr(self, "_ood_ref_state_", None)
+                if ood_st is not None and "d_raw_ref_local" in ood_st:
+                    loc_r = torch.median(ood_st["d_raw_ref_local"][nbr_raw], dim=1).values.clamp(min=1e-6)
+                    ood_t[u_idx_t] = d_qu.mean(dim=1) / loc_r
+                else:
+                    ood_t[u_idx_t] = d_qu.mean(dim=1)
             other_m = (~unlbl_m) if Z_raw_ref is not None else np.ones(N_q, dtype=bool)
             if np.any(other_m):
                 o_idx_t = torch.as_tensor(np.flatnonzero(other_m), dtype=torch.long, device=device)
                 Z_qo = Z_q[o_idx_t]
                 if self.Z_ref_.shape[0] > 50_000 and Z_qo.shape[0] > 512 and getattr(self, "_ivf_z_ref_", None) is None:
                     self._ivf_z_ref_ = build_ivf_index(self.Z_ref_, seed=self.seed)
-                d_qo, _ = gpu_batched_knn(
+                d_qo, nbr_o = gpu_batched_knn(
                     Z_qo, self.Z_ref_, k=min(15, self.Z_ref_.shape[0]), ivf_index=getattr(self, "_ivf_z_ref_", None)
                 )
-                ood_t[o_idx_t] = d_qo.mean(dim=1)
-            ood_score = ood_t.detach().cpu().numpy().astype(np.float32)
+                ood_st = getattr(self, "_ood_ref_state_", None)
+                if ood_st is not None and "d_ref_local" in ood_st:
+                    loc_o = torch.median(ood_st["d_ref_local"][nbr_o], dim=1).values.clamp(min=1e-6)
+                    ood_t[o_idx_t] = d_qo.mean(dim=1) / loc_o
+                else:
+                    ood_t[o_idx_t] = d_qo.mean(dim=1)
         else:
-            if self.Z_ref_.shape[0] > 50_000 and Z_q.shape[0] > 512 and getattr(self, "_ivf_z_ref_", None) is None:
-                self._ivf_z_ref_ = build_ivf_index(self.Z_ref_, seed=self.seed)
-            d_q, _ = gpu_batched_knn(
-                Z_q, self.Z_ref_, k=min(15, self.Z_ref_.shape[0]), ivf_index=getattr(self, "_ivf_z_ref_", None)
+            use_raw_sp = bool(unseen_batch and len(self.phi_b_) > 1 and Z_raw_ref is not None)
+            ref_sp = Z_raw_ref if use_raw_sp else self.Z_ref_
+            ivf_attr = "_ivf_raw_ref_" if use_raw_sp else "_ivf_z_ref_"
+            if ref_sp.shape[0] > 50_000 and Z_q.shape[0] > 512 and getattr(self, ivf_attr, None) is None:
+                setattr(self, ivf_attr, build_ivf_index(ref_sp, seed=self.seed))
+            d_q, nbr_q = gpu_batched_knn(
+                Z_q, ref_sp, k=min(15, ref_sp.shape[0]), ivf_index=getattr(self, ivf_attr, None)
             )
-            ood_score = d_q.mean(dim=1).detach().cpu().numpy().astype(np.float32)
+            ood_st = getattr(self, "_ood_ref_state_", None)
+            loc_key = "d_raw_ref_local" if use_raw_sp else "d_ref_local"
+            if ood_st is not None and loc_key in ood_st:
+                loc_q = torch.median(ood_st[loc_key][nbr_q], dim=1).values.clamp(min=1e-6)
+                ood_t = d_q.mean(dim=1) / loc_q
+            else:
+                ood_t = d_q.mean(dim=1)
+
+        ood_st = getattr(self, "_ood_ref_state_", None)
+        if ood_st is not None and "P_ref_k" in ood_st:
+            P_ref_k = ood_st["P_ref_k"]
+            sqrt_Pk = torch.sqrt(P_ref_k.clamp(min=0.0))
+            if sp.issparse(X_src):
+                L_tot_q = torch.as_tensor(np.asarray(X_src.sum(axis=1)).ravel(), dtype=torch.float64, device=device).clamp_min(1.0)
+            else:
+                L_tot_q = torch.zeros(N_q, dtype=torch.float64, device=device)
+                mat_full_q = RowBlockMatrix(X_src, device=device)
+                for _r0, _r1, _rl, _cl, _vl in mat_full_q.iter_blocks():
+                    if _rl.numel() > 0:
+                        L_tot_q.scatter_add_(0, _rl.long() + _r0, _vl.double())
+                L_tot_q = L_tot_q.clamp_min(1.0)
+            bc_q = torch.zeros((N_q, int(P_ref_k.shape[0])), dtype=torch.float32, device=device)
+            for _r0, _r1, _rl, _cl, _vl in mat_q.iter_blocks():
+                _nb = int(_rl.numel())
+                if _nb == 0:
+                    continue
+                for _p0 in range(0, _nb, 1_000_000):
+                    _p1 = min(_nb, _p0 + 1_000_000)
+                    _rg = _rl[_p0:_p1].long() + _r0
+                    _sw = torch.sqrt((_vl[_p0:_p1].double() / L_tot_q[_rg]).clamp(min=0.0)).float()
+                    bc_q.index_add_(0, _rg, _sw[:, None] * sqrt_Pk[:, _cl[_p0:_p1].long()].T)
+            k_bq = torch.argmax(bc_q, dim=1)
+            bc_bq = bc_q[torch.arange(N_q, device=device), k_bq].clamp(0.0, 1.0)
+            L_eff_q = (L_tot_q / phi_q.double().clamp_min(1e-6)).clamp_min(1.0).float()
+            e_pois_q = torch.empty(N_q, dtype=torch.float32, device=device)
+            for _s0 in range(0, N_q, 2048):
+                _e0 = min(N_q, _s0 + 2048)
+                _pk = P_ref_k[k_bq[_s0:_e0]]
+                _le = L_eff_q[_s0:_e0, None]
+                e_pois_q[_s0:_e0] = (_pk / (8.0 * _le * _pk + 1.0)).sum(dim=1)
+            h_ex_q = (1.0 - bc_bq) - e_pois_q
+            z_orth_q = ((h_ex_q - ood_st["h_med_k"][k_bq]) / ood_st["h_mad_k"][k_bq].clamp_min(1e-4)).clamp(min=0.0)
+            ood_t = torch.hypot(ood_t, z_orth_q)
+        ood_score = ood_t.detach().cpu().numpy().astype(np.float32)
         Z_q_np = Z_q.detach().cpu().numpy().astype(np.float32)
 
         if is_ad and not is_backed:
@@ -1604,6 +1818,7 @@ class Meniscus:
         if align_st is not None:
             meta["align_sigma"] = float(align_st["sigma"])
             meta["align_M_al"] = int(align_st["M_al"])
+            meta["align_scale_1d"] = float(align_st.get("scale_1d", 1.0))
             arrays["meta_json"] = np.array(json.dumps(meta), dtype=np.str_)
             for k_al in ("Y_blk", "beta_bm", "beta_bar_b", "div_pen"):
                 arrays[f"align_{k_al}"] = align_st[k_al].detach().cpu().numpy().astype(np.float32)
@@ -1613,6 +1828,10 @@ class Meniscus:
                 arrays[f"{key_pfx}_centroids"] = idx_obj["centroids"].detach().cpu().numpy().astype(np.float32)
                 arrays[f"{key_pfx}_ref_ord"] = idx_obj["ref_ord"].detach().cpu().numpy().astype(np.int64)
                 arrays[f"{key_pfx}_list_starts"] = np.asarray(idx_obj["list_starts"], dtype=np.int64)
+        ood_st = getattr(self, "_ood_ref_state_", None)
+        if ood_st is not None:
+            for k_o, v_o in ood_st.items():
+                arrays[f"ood_{k_o}"] = v_o.detach().cpu().numpy().astype(np.float32)
         np.savez(out_path, **arrays)
         return out_path
 
@@ -1716,10 +1935,19 @@ class Meniscus:
                     "div_pen": torch.as_tensor(data["align_div_pen"], dtype=torch.float32, device=dev),
                     "sigma": float(meta.get("align_sigma", 0.1)),
                     "M_al": int(meta.get("align_M_al", int(data["align_Y_blk"].shape[0]))),
+                    "scale_1d": float(meta.get("align_scale_1d", 1.0)),
                 }
             else:
                 m.align_state_ = None
             # Derived state: existing checkpoint files need no new fields.
+            if "ood_d_ref_local" in data.files:
+                m._ood_ref_state_ = {
+                    k_o: torch.as_tensor(data[f"ood_{k_o}"], dtype=torch.float32, device=dev)
+                    for k_o in ("d_ref_local", "d_raw_ref_local", "P_ref_k", "h_med_k", "h_mad_k")
+                    if f"ood_{k_o}" in data.files
+                }
+            else:
+                m._ood_ref_state_ = None
             m._query_response_ = None
             m.fitted_ = True
             return m

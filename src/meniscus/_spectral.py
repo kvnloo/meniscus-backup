@@ -217,11 +217,23 @@ def refine_conditional_sample_pcr_factor(
         st_s = state_idx[st:en]
         L_s = torch.zeros(n_s, dtype=torch.float64, device=device)
         Y_mg = torch.zeros((M, G), dtype=torch.float64, device=device)
+        g_gcd_s = 0
+        nonint_s = False
         for r0, r1, rl, cl, vl in mat.iter_row_range(st, en):
             if rl.numel() == 0:
                 continue
             r_loc = rl.long() + (r0 - st)
             vd = vl.double()
+            if not nonint_s and g_gcd_s != 1:
+                vr = torch.round(vd)
+                if bool((torch.abs(vd - vr) > 1e-6).any().item()):
+                    nonint_s = True
+                else:
+                    vi = vr.long()
+                    vi_pos = vi[vi > 0]
+                    if vi_pos.numel() > 0:
+                        b_gcd = int(np.gcd.reduce(vi_pos.cpu().numpy()))
+                        g_gcd_s = b_gcd if g_gcd_s == 0 else math.gcd(g_gcd_s, b_gcd)
             L_s.scatter_add_(0, r_loc, vd)
             Y_mg.view(-1).scatter_add_(0, st_s[r_loc] * G + cl.long(), vd)
 
@@ -254,13 +266,48 @@ def refine_conditional_sample_pcr_factor(
         eff_sx = (P_mg * e1_sm[:, None]).sum(dim=0)
         df_res = max(float(n_s) - n_occ, 1.0)
         ss_res = (s_x2 - 2.0 * sum_xmu + sum_mu2).clamp(min=0.0)
+        # Exact NB variance law under PCR scaling phi: E[fano_g] = phi + (1 / theta_g) * mu_bar_g
+        # where mu_bar_g = sum_m P_mg^2 * L2_sm / eff_sx is the variance-weighted mean expected count.
+        mu_bar = sum_mu2 / eff_sx.clamp(min=1e-12)
         valid = (s_x >= 20.0) & (eff_sx >= 1.0)
         n_val = int(valid.sum().item())
         if n_val > 0:
-            fano = (ss_res[valid] / eff_sx[valid]).float()
-            phi_raw = max(1.0, float(torch.quantile(fano, 0.25).item()))
+            fano_v = (ss_res[valid] / eff_sx[valid]).double()
+            mu_v = mu_bar[valid].double()
+            f_q25 = max(1.0, float(torch.quantile(fano_v, 0.25).item()))
+            # Smooth C^inf scale-invariant inverse-mean weighted quantile-0.25 IRLS mu -> 0+ intercept
+            w_mu = 1.0 / (1.0 + mu_v / f_q25)
+
+            def _wls_nonneg(w_vec: torch.Tensor) -> tuple[float, float]:
+                sw = float(w_vec.sum().item())
+                if sw <= 1e-12:
+                    return f_q25, 0.0
+                mx = float((w_vec * mu_v).sum().item()) / sw
+                my = float((w_vec * fano_v).sum().item()) / sw
+                dx = mu_v - mx
+                vxx = float((w_vec * dx * dx).sum().item())
+                if vxx <= 1e-12:
+                    return max(1.0, my), 0.0
+                beta = max(0.0, float((w_vec * dx * (fano_v - my)).sum().item()) / vxx)
+                alpha = my - beta * mx
+                if alpha < 1.0:
+                    alpha = 1.0
+                    m2 = float((w_vec * mu_v * mu_v).sum().item())
+                    beta = max(0.0, float((w_vec * mu_v * (fano_v - 1.0)).sum().item()) / max(m2, 1e-12))
+                return alpha, beta
+
+            alpha_f, beta_f = _wls_nonneg(w_mu)
+            delta_f = 0.05 * f_q25
+            for _ in range(8):
+                r_f = fano_v - (alpha_f + beta_f * mu_v)
+                tau_w = torch.where(r_f >= 0.0, 0.25, 0.75)
+                alpha_f, beta_f = _wls_nonneg(w_mu * tau_w / torch.sqrt(r_f * r_f + delta_f * delta_f))
+            phi_raw = max(1.0, float(alpha_f))
             w_conf = (df_res / (df_res + 10.0)) * (float(n_val) / (float(n_val) + 10.0))
-            phi_s[s] = math.exp(w_conf * math.log(phi_raw))
+            phi_est = math.exp(w_conf * math.log(phi_raw))
+            if not nonint_s and g_gcd_s > 1:
+                phi_est = max(phi_est, float(g_gcd_s))
+            phi_s[s] = phi_est
     return phi_s
 
 
@@ -400,7 +447,7 @@ def _eval_zero_offset_sq_sum(
     kind: str,
     L_safe: torch.Tensor,
     b_g: torch.Tensor,
-    scale_g: float,
+    scale_g: float | torch.Tensor,
     alpha: float,
 ) -> torch.Tensor:
     """Return float64 column sums of squared zero-entry offsets in O((N + G) * r), chunked over cells."""
@@ -416,7 +463,8 @@ def _eval_zero_offset_sq_sum(
         e0 = min(N, s0 + 65536)
         u_s = (_eval_cheb_basis(xa[s0:e0], n_pts) @ Cu) * torch.exp(0.5 * la[s0:e0])[:, None]
         u_sum += u_s.sum(dim=0)
-    V_b = (_eval_cheb_basis(xb, n_pts) @ Cv) * (torch.exp(0.5 * lb) * float(scale_g) * act)[:, None]
+    sc_t = scale_g.double() if isinstance(scale_g, torch.Tensor) else float(scale_g)
+    V_b = (_eval_cheb_basis(xb, n_pts) @ Cv) * (torch.exp(0.5 * lb) * sc_t * act)[:, None]
     return (V_b @ u_sum).clamp(min=0.0)
 
 
@@ -445,6 +493,7 @@ def _asinh_pearson_stats_streamed(
     batch_idx: torch.Tensor | None,
     n_batches: int,
     theta_scalar: float,
+    theta_g: torch.Tensor | None = None,
 ):
     """Streamed O(nnz) summary statistics for asinh-NB-Pearson residuals and conditional NB dispersion.
 
@@ -497,7 +546,11 @@ def _asinh_pearson_stats_streamed(
         Ub_sum.index_add_(0, batch_idx, U_L)
         sum_yb = -(Ub_sum @ V_b.T)
 
-    # Zero-entry sums of squared NB Pearson residuals for conditional dispersion v_p_cond
+    # Zero-entry sums of squared NB Pearson residuals for conditional dispersion v_p_cond (per-gene theta_g!)
+    _th_src = getattr(theta_g, "_theta_for_v_p", theta_g) if theta_g is not None else None
+    th_p_vec = _th_src.clamp(min=1.0, max=500.0).double() if _th_src is not None else torch.full((G,), th_use, dtype=torch.float64, device=device)
+    inv_th_vec = (1.0 / th_p_vec).float()
+    inv_th_vec64 = 1.0 / th_p_vec
     c_p = math.sqrt(float(max(N, 1)))
     p_bg = None
     cb_p = None
@@ -517,14 +570,14 @@ def _asinh_pearson_stats_streamed(
             us = (_eval_cheb_basis(xa_all[s0:e0], n_pts) @ Cu2) * torch.exp(0.5 * la_all[s0:e0])[:, None]
             ub_f2.index_add_(0, batch_idx[s0:e0], us)
         for b in range(n_batches):
-            bg_b = p_bg[b] * inv_th
+            bg_b = p_bg[b] * inv_th_vec
             act_b = (bg_b > 0).double()
             lb_b = torch.log(bg_b.double().clamp(min=math.exp(b_lo), max=math.exp(b_hi)))
             xb_b = 2.0 * (lb_b - b_lo) / (b_hi - b_lo) - 1.0
-            vb_b = (_eval_cheb_basis(xb_b, n_pts) @ Cv2) * (torch.exp(0.5 * lb_b) * th_use * act_b)[:, None]
+            vb_b = (_eval_cheb_basis(xb_b, n_pts) @ Cv2) * (torch.exp(0.5 * lb_b) * th_p_vec * act_b)[:, None]
             sum_p2 += (vb_b @ ub_f2[b]).clamp(min=0.0)
     else:
-        sum_p2 = _eval_zero_offset_sq_sum("f2", L_safe, b_g, th_use, 0.0)
+        sum_p2 = _eval_zero_offset_sq_sum("f2", L_safe, p_glob * inv_th_vec, th_p_vec, 0.0)
 
     # Cache dy_nz ONLY when the entire matrix fits in a single shard (zero extra pass on <= 60M nnz)
     single_shard = len(mat._blocks) == 1
@@ -570,12 +623,12 @@ def _asinh_pearson_stats_streamed(
                 sum_yb += _added((n_batches * G,), batch_idx[r_g] * G + cs, dyd, dim=0).view(n_batches, G)
         del dyd, dy, y_0
 
-        # Smoothly sqrt(N_b)-bounded NB Pearson increment kills single-cell outlier variance spikes
+        # Smoothly sqrt(N_b)-bounded per-gene NB Pearson increment kills single-cell outlier variance spikes
         if p_bg is not None and cb_p is not None:
             del inv_sig, r_0
             bi = batch_idx[r_g]
             mu_b = L_safe[r_g] * p_bg[bi, cs]
-            is_b = torch.rsqrt((mu_b + (mu_b * mu_b) * inv_th).clamp(min=1e-18))
+            is_b = torch.rsqrt((mu_b + (mu_b * mu_b) * inv_th_vec[cs]).clamp(min=1e-18))
             r0_b = -mu_b * is_b
             ce = cb_p[bi]
             dp = (ce * torch.tanh((ve * is_b) / ce)).double()
@@ -583,10 +636,14 @@ def _asinh_pearson_stats_streamed(
             sum_p2.scatter_add_(0, cs, dp * dp + 2.0 * r0_b.double() * dp)
             del r0_b
         else:
-            dp = (c_p * torch.tanh((ve * inv_sig) / c_p)).double()
-            del inv_sig
-            sum_p2.scatter_add_(0, cs, dp * dp + 2.0 * r_0.double() * dp)
-            del r_0
+            del inv_sig, r_0
+            mu_g = L_safe[r_g] * p_glob[cs]
+            is_g = torch.rsqrt((mu_g + (mu_g * mu_g) * inv_th_vec[cs]).clamp(min=1e-18))
+            r0_g = -mu_g * is_g
+            dp = (c_p * torch.tanh((ve * is_g) / c_p)).double()
+            del is_g, mu_g
+            sum_p2.scatter_add_(0, cs, dp * dp + 2.0 * r0_g.double() * dp)
+            del r0_g
         del dp, cs, r_g, rl, cl, vl, ve
 
     sum_y2 = sum_y2 - 2.0 * (V_b * du_acc).sum(dim=1)
@@ -616,7 +673,7 @@ def _asinh_pearson_stats_streamed(
     # giving Var_{H0}(v_{p,g}) = (1/df_occ^2) * sum_{i in occ} (2 + 1/V_{ig} + 6/th)
     # and exact Satterthwaite df nu_g^Satt = 2 / Var_{H0}(v_{p,g}).
     var_sum = torch.zeros(G, dtype=torch.float64, device=device)
-    c_base = 2.0 + 6.0 * inv_th
+    c_base_g = 2.0 + 6.0 * inv_th_vec64
     if n_batches > 1 and batch_idx is not None:
         for b_i in range(n_batches):
             mb = (batch_idx == b_i)
@@ -629,22 +686,24 @@ def _asinh_pearson_stats_streamed(
             if not occ_b.any():
                 continue
             pb_o = pb[occ_b]
+            ith_o = inv_th_vec64[occ_b]
             inv_v_acc = torch.zeros(pb_o.numel(), dtype=torch.float64, device=device)
             for j0 in range(0, n_bi, 1024):
                 mu_b = Lb[j0 : j0 + 1024, None] * pb_o[None, :]
-                inv_v_acc += (1.0 / (mu_b + mu_b * mu_b * inv_th).clamp(min=1e-12)).sum(dim=0)
-            var_sum[occ_b] += float(n_bi) * c_base + inv_v_acc
+                inv_v_acc += (1.0 / (mu_b + mu_b * mu_b * ith_o[None, :]).clamp(min=1e-12)).sum(dim=0)
+            var_sum[occ_b] += float(n_bi) * c_base_g[occ_b] + inv_v_acc
     else:
         Lb = L_safe.double()
         pb = p_glob.double()
         occ_b = pb > 0.0
         if occ_b.any():
             pb_o = pb[occ_b]
+            ith_o = inv_th_vec64[occ_b]
             inv_v_acc = torch.zeros(pb_o.numel(), dtype=torch.float64, device=device)
             for j0 in range(0, N, 1024):
                 mu_b = Lb[j0 : j0 + 1024, None] * pb_o[None, :]
-                inv_v_acc += (1.0 / (mu_b + mu_b * mu_b * inv_th).clamp(min=1e-12)).sum(dim=0)
-            var_sum[occ_b] += float(N) * c_base + inv_v_acc
+                inv_v_acc += (1.0 / (mu_b + mu_b * mu_b * ith_o[None, :]).clamp(min=1e-12)).sum(dim=0)
+            var_sum[occ_b] += float(N) * c_base_g[occ_b] + inv_v_acc
     df_satt = torch.where(
         var_sum > 0.0,
         (2.0 * df_occ.double() * df_occ.double()) / var_sum.clamp(min=1e-12),
@@ -1102,12 +1161,19 @@ def _sample_exact_nb_null_edges(
     act_g = torch.nonzero(p_glob > 0, as_tuple=False).squeeze(-1)
     if act_g.numel() == 0:
         return None
+    # Canonical column-permutation-invariant ordering by (p_glob, theta_g, wiener_data)
+    act_g = act_g[torch.argsort(wiener_data[act_g], descending=True, stable=True)]
+    act_g = act_g[torch.argsort(theta_g[act_g], descending=True, stable=True)]
     act_g = act_g[torch.argsort(p_glob[act_g], descending=True, stable=True)]
+    G_n = int(act_g.numel())
+    p_ord = p_glob[act_g]
+    th_ord = theta_g[act_g].clamp(min=1.0, max=500.0)
+    w_ord = wiener_data[act_g]
     L_sorted, _ = torch.sort(L_safe, descending=True)
 
     s0_norm_max = 0.0
     s1_norm_max = 0.0
-    ch = max(1, min(act_g.numel(), int(6_000_000 // max(n_null, 1))))
+    ch = max(1, min(G_n, int(6_000_000 // max(n_null, 1))))
 
     for _ in range(n_draws):
         if n_null < N:
@@ -1117,33 +1183,33 @@ def _sample_exact_nb_null_edges(
             L_n = L_sorted
 
         rl, cl, vl = [], [], []
-        for s in range(0, act_g.numel(), ch):
-            gs = act_g[s : s + ch]
-            mu_ch = L_n[:, None] * p_glob[gs][None, :]
-            th_ch = theta_g[gs][None, :].clamp(min=1.0, max=500.0)
+        for s in range(0, G_n, ch):
+            e = min(G_n, s + ch)
+            mu_ch = L_n[:, None] * p_ord[s:e][None, :]
+            th_ch = th_ord[s:e][None, :]
             gam = torch._standard_gamma(th_ch.expand_as(mu_ch), generator=gen) / th_ch
             cnt = torch.poisson((mu_ch * gam).clamp(min=0.0, max=1e6), generator=gen)
             nz = torch.nonzero(cnt > 0, as_tuple=False)
             if nz.numel() > 0:
                 rl.append(nz[:, 0].to(torch.int32))
-                cl.append(gs[nz[:, 1]].to(torch.int32))
+                cl.append((nz[:, 1] + s).to(torch.int32))
                 vl.append(cnt[nz[:, 0], nz[:, 1]])
         if len(rl) == 0:
             continue
         rn = torch.cat(rl)
         cn = torch.cat(cl)
         vn = torch.cat(vl)
-        dy_nz, cm_n, v_n, U_Ln, V_bn = _asinh_pearson_stats_coo(rn, cn, vn, n_null, G, theta_scalar)
-        # Apply the data's OWN gene variance weights wiener_data so every column of the null matrix
-        # has the exact same noise variance wiener_data_g^2 as the data matrix (eliminating bulk mismatch!)
+        dy_nz, cm_n, v_n, U_Ln, V_bn = _asinh_pearson_stats_coo(rn, cn, vn, n_null, G_n, theta_scalar)
+        # Apply the data's OWN gene variance weights w_ord so every column of the null matrix
+        # has the exact same noise variance w_ord_g^2 as the data matrix (eliminating bulk mismatch!)
         act_n = v_n > 1e-6
-        wn_g = torch.where(act_n, wiener_data / torch.sqrt(v_n.clamp(min=1e-6)), torch.zeros_like(wiener_data))
-        Dn_csr, Dn_csr_T = _build_int32_csr_pair(rn, cn, dy_nz * wn_g[cn.long()], n_null, G)
+        wn_g = torch.where(act_n, w_ord / torch.sqrt(v_n.clamp(min=1e-6)), torch.zeros_like(w_ord))
+        Dn_csr, Dn_csr_T = _build_int32_csr_pair(rn, cn, dy_nz * wn_g[cn.long()], n_null, G_n)
         V_bn_w = V_bn * wn_g.double()[:, None]
         V_bn_wf = V_bn_w.float()
         U_Lnf = U_Ln.float()
         cm_nw = cm_n * wn_g
-        if (N > G) and G >= 4:
+        if (N > G_n) and G_n >= 4:
             cm_nw64 = cm_nw.double()
 
             def ata_n(V):
@@ -1156,11 +1222,11 @@ def _sample_exact_nb_null_edges(
                 )
 
             Sn_rec, _, _ = _fused_block_krylov_ata_svd(
-                ata_n, G, min(2, G), device, gen, q_min=4, q_max=12, oversample=10, tol=2e-3
+                ata_n, G_n, min(2, G_n), device, gen, q_min=4, q_max=12, oversample=10, tol=2e-3
             )
             Sn = Sn_rec.float()
         else:
-            r_n = min(16, max(2, min(n_null, G) - 1))
+            r_n = min(16, max(2, min(n_null, G_n) - 1))
 
             def mv_n(V):
                 return _csr_mm(Dn_csr, V) - U_Lnf @ (V_bn_wf.T @ V) - (cm_nw @ V)[None, :]
@@ -1168,8 +1234,8 @@ def _sample_exact_nb_null_edges(
             def mvt_n(U):
                 return _csr_mm(Dn_csr_T, U) - V_bn_wf @ (U_Lnf.T @ U) - cm_nw[:, None] * U.sum(dim=0, keepdim=True)
 
-            _, Sn, _ = _converged_power_svd(mv_n, mvt_n, G, r_n, device, gen, min_iter=3, max_iter=12, tol=2e-3)
-        wiener_null = torch.where(act_n, wiener_data, torch.zeros_like(wiener_data))
+            _, Sn, _ = _converged_power_svd(mv_n, mvt_n, G_n, r_n, device, gen, min_iter=3, max_iter=12, tol=2e-3)
+        wiener_null = torch.where(act_n, w_ord, torch.zeros_like(w_ord))
         c_max_n = max(float(wiener_null.max().item()), 1e-6)
         e_null = max(float((wiener_null ** 2).sum().item()), 1e-12)
         denom_bulk = c_max_n * math.sqrt(float(n_null)) + math.sqrt(e_null)
@@ -1241,7 +1307,7 @@ def anscombe_nb_svd(
         theta_use = theta_g
 
     dy_nz_single, cm_y, v_y_tot, v_y_win, v_p_cond, L_safe, L_ref, p_glob, nz_c, U_L, V_b, df_occ = (
-        _asinh_pearson_stats_streamed(mat, phi_cell, batch_idx, n_batches, th_med)
+        _asinh_pearson_stats_streamed(mat, phi_cell, batch_idx, n_batches, th_med, theta_g=theta_g)
     )
     w_g, wiener_data, gene_sig, gene_amp, gene_fwin, n_sel = _wiener_gene_weights(
         v_y_win, v_y_tot, v_p_cond, nz_c, df_occ
@@ -1825,7 +1891,7 @@ def project_anscombe_nb_frozen(
         inv_th = 1.0 / th_med
         N_use = N_q
 
-        from ._ambient import _segment_totals
+        from ._ambient import _ordered_totals
         Vd = V.double()
         G_v = int(V.shape[0])
         nnz_q = int(row_q.numel())
@@ -1838,7 +1904,7 @@ def project_anscombe_nb_frozen(
             rq_s, cq_s, vq_s = row_q, col_q, val_eff_q
         ptr_r = torch.searchsorted(rq_s.contiguous(), torch.arange(N_q + 1, dtype=rq_s.dtype, device=device))
         if device.type == "cuda":
-            L_q = _segment_totals(vq_s.to(dtype=torch.float64, copy=True), ptr_r)
+            L_q = _ordered_totals(vq_s, ptr_r)
         else:
             from ._ambient import _added
             L_q = _added((N_q,), rq_s.long(), vq_s.double())
@@ -1910,7 +1976,16 @@ def _finalize_eb_dispersion(
     w = tau2 / (tau2 + var_est)
     log_a_raw = torch.log(alpha_raw.clamp(min=1e-4, max=50.0))
     alpha_eb = torch.exp(w * log_a_raw + (1.0 - w) * mu_prior)
-    return (1.0 / alpha_eb.clamp(min=1e-3, max=1.0)).clamp(min=1.0, max=1000.0)
+    th_out = (1.0 / alpha_eb.clamp(min=1e-3, max=1.0)).clamp(min=1.0, max=1000.0)
+    # Exact delta-method eff_mu2-aware EB shrinkage for gene-level Pearson dispersion v_p_cond:
+    # prevents low-eff_mu2 sparse genes with alpha_raw <= 0 from snapping to Poisson (theta=500),
+    # while preserving exact per-gene theta_g on well-sampled bursty/clean genes!
+    alpha_hat = alpha_raw.clamp(min=math.exp(mu_prior))
+    var_p = (2.0 / (eff_mu2.clamp(min=1e-6) * (alpha_hat * alpha_hat)) + 2.0 / s_x.clamp(min=2.0)).float()
+    w_p = tau2 / (tau2 + var_p)
+    alpha_p_eb = torch.exp(w_p * log_a_raw + (1.0 - w_p) * mu_prior)
+    th_out._theta_for_v_p = (1.0 / alpha_p_eb.clamp(min=1e-3, max=1.0)).clamp(min=1.0, max=500.0)
+    return th_out
 
 
 def estimate_conditional_eb_dispersion_streamed(

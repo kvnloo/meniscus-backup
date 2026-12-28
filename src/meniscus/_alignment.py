@@ -58,6 +58,17 @@ def fast_kmeans_anchors(Z: torch.Tensor, M_target: int, seed: int = 0, n_tries: 
         C[ne] = new_C[ne] / cnts[ne, None]
     return assign
 
+def _to_unit_sphere(Z: torch.Tensor, scale_1d: float | None = None) -> tuple[torch.Tensor, float]:
+    """Project Z onto the unit sphere; for K == 1 use exact conformal stereographic lift R^1 -> S^1."""
+    Zd = Z.double()
+    if Zd.shape[1] == 1:
+        sc = float(scale_1d) if (scale_1d is not None and scale_1d > 0.0) else max(float(Zd.square().mean().sqrt().item()), 1e-6)
+        u = Zd[:, 0] / sc
+        den = 1.0 + u * u
+        return torch.stack((2.0 * u / den, (1.0 - u * u) / den), dim=1).float(), sc
+    return (Zd / Zd.norm(dim=1, keepdim=True).clamp(min=1e-6)).float(), 1.0
+
+
 def batch_unique_safe_align(
     Z_orig: torch.Tensor,
     batch_idx: torch.Tensor,
@@ -82,8 +93,9 @@ def batch_unique_safe_align(
     cap_al = min(256, max(100, int(round(math.sqrt(N) * 0.5))))
     M_al = max(1, min(cap_al, max(2, int(round(N / 30.0))), N))
     batch_counts = torch.bincount(batch_idx, minlength=B).float().clamp(min=1.0)
-    batch_priors = batch_counts / batch_counts.sum()
-    lam_b = (0.2 * batch_counts / float(M_al)).clamp(min=1.0)[:, None]
+    n_harm = float(B) / float((1.0 / batch_counts.double()).sum().item())
+    bw_batch = (n_harm / batch_counts.double()).float()
+    lam_b = torch.full((B, 1), max(1.0, 0.2 * n_harm / float(M_al)), dtype=torch.float32, device=device)
     theta = 2.0 / max(math.log2(float(B)), 1.0)
 
     # Pre-group cell indices contiguously by batch ONCE -> O(N) instead of O(B * N) per round!
@@ -100,7 +112,7 @@ def batch_unique_safe_align(
     sigma = 0.1
 
     # Deterministic medoid-Gonzalez seed on the unit sphere (zero RNG; invariant to row order, seed, -Z, and Z @ Q)
-    Z_unit = (Z_cur.double() / Z_cur.double().norm(dim=1, keepdim=True).clamp(min=1e-6)).float()
+    Z_unit, scale_1d = _to_unit_sphere(Z_cur)
     c_mean = Z_unit.double().mean(dim=0)
     c_mean = c_mean / c_mean.norm().clamp(min=1e-12)
     c_idx = torch.empty(M_al, dtype=torch.long, device=device)
@@ -117,19 +129,18 @@ def batch_unique_safe_align(
         R[s0:e0] = torch.softmax(-2.0 * (1.0 - (Z_unit[s0:e0] @ Y.T)) / sigma, dim=1)
 
     for rd in range(n_rounds):
-        Z_unit = (Z_cur.double() / Z_cur.double().norm(dim=1, keepdim=True).clamp(min=1e-6)).float()
+        Z_unit, _ = _to_unit_sphere(Z_cur, scale_1d)
         # Synchronous deterministic damped Harmony-style EM (zero randperm, float64 aggregation)
         for _ in range(4):
-            Y_sum = torch.zeros((M_al, K), dtype=torch.float64, device=device)
+            Y_sum = torch.zeros((M_al, Z_unit.shape[1]), dtype=torch.float64, device=device)
             O_bm = torch.zeros((B, M_al), dtype=torch.float64, device=device)
             for s0 in range(0, N, 65536):
                 e0 = min(N, s0 + 65536)
-                Rw_c = (R[s0:e0] * w_ord[s0:e0, None]).double()
+                Rw_c = (R[s0:e0] * (w_ord[s0:e0] * bw_batch[b_idx_ord[s0:e0]])[:, None]).double()
                 Y_sum += Rw_c.T @ Z_unit[s0:e0].double()
                 O_bm.index_add_(0, b_idx_ord[s0:e0], Rw_c)
             Y_blk = (Y_sum / Y_sum.norm(dim=1, keepdim=True).clamp(min=1e-6)).float()
-            N_m = O_bm.sum(dim=0).clamp(min=1e-4)
-            E_bm = batch_priors.double()[:, None] * N_m[None, :]
+            E_bm = O_bm.sum(dim=0, keepdim=True) / float(B)
             div_pen = (theta * torch.log(((E_bm + 1.0) / (O_bm + 1.0)).clamp(min=1e-4))).float()
             for s0 in range(0, N, 65536):
                 e0 = min(N, s0 + 65536)
@@ -142,7 +153,7 @@ def batch_unique_safe_align(
             bs0, be0 = b_starts[b], b_starts[b + 1]
             if be0 <= bs0:
                 continue
-            Rw_b = R[bs0:be0] * w_ord[bs0:be0, None]
+            Rw_b = R[bs0:be0] * (w_ord[bs0:be0] * bw_batch[b])[:, None]
             O_bm[b] = Rw_b.sum(dim=0)
             Z_sum_bm[b] = Rw_b.T @ Z_ord[bs0:be0]
 
@@ -180,6 +191,7 @@ def batch_unique_safe_align(
         "div_pen": div_pen,
         "sigma": float(sigma),
         "M_al": int(M_al),
+        "scale_1d": float(scale_1d),
     }
     return Z_out, align_state
 
@@ -204,6 +216,7 @@ def project_align_known_batches(
     beta_bar_b = align_state["beta_bar_b"].to(device=device, dtype=torch.float32)
     div_pen = align_state["div_pen"].to(device=device, dtype=torch.float32)
     sigma = float(align_state["sigma"])
+    scale_1d = float(align_state.get("scale_1d", 1.0))
     B = int(beta_bm.shape[0])
 
     Z_out = Z_q.clone()
@@ -229,8 +242,7 @@ def project_align_known_batches(
             for s0 in range(0, act_idx.numel(), 65536):
                 e0 = min(act_idx.numel(), s0 + 65536)
                 idx_c = act_idx[s0:e0]
-                Zc_d = Z_cur[idx_c].double()
-                Zu = (Zc_d / Zc_d.norm(dim=1, keepdim=True).clamp(min=1e-6)).float()
+                Zu, _ = _to_unit_sphere(Z_cur[idx_c], scale_1d)
                 Rq = torch.softmax(-2.0 * (1.0 - (Zu @ Y_blk.T)) / sigma + dp_b[None, :], dim=1)
                 Z_next_act[s0:e0] = Z_raw_sub[idx_c] - (Rq @ bb)
             Z_prev_act = Z_cur[act_idx]

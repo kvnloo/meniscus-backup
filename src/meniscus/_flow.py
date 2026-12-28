@@ -51,7 +51,9 @@ def fit_acquisition_flow(
     offset = (plan["mu_w"] - plan["H_mean"] @ plan["B_w"]) @ V.double()
     F_all = phi_cell.double().clamp_min(1e-6)
 
+    import numpy as np
     n_t = torch.zeros(N, dtype=torch.float64, device=device)
+    g_gcd = 0
     for r0, r1, rl, cl, vl in mat.iter_blocks():
         if vl.numel() == 0:
             continue
@@ -59,7 +61,17 @@ def fit_acquisition_flow(
             return torch.empty((N, K), dtype=torch.float32, device=device), None
         if int((vl != vl.round()).sum().item()) > 0:
             return torch.empty((N, K), dtype=torch.float32, device=device), None
+        if g_gcd != 1:
+            vi_np = vl.detach().round().to(torch.int64).cpu().numpy()
+            pos = vi_np[vi_np > 0]
+            if pos.size > 0:
+                g_cur = int(np.gcd.reduce(pos))
+                g_gcd = g_cur if g_gcd == 0 else math.gcd(g_gcd, g_cur)
         n_t[r0:r1].index_add_(0, rl.long(), vl.double())
+    inv_g = (1.0 / float(g_gcd)) if g_gcd > 1 else 1.0
+    if inv_g != 1.0:
+        n_t = (n_t * inv_g).round()
+        F_all = (F_all * inv_g).clamp_min(1e-6)
     if not bool((n_t > 1.0).any().item()):
         return torch.empty((N, K), dtype=torch.float32, device=device), None
 
@@ -108,7 +120,7 @@ def fit_acquisition_flow(
                     s1 = min(s0 + step, sn)
                     r_g = r0 + ra + rl_s[s0:s1]
                     c_g = cl_s[s0:s1].long()
-                    u = vl_s[s0:s1].double()
+                    u = vl_s[s0:s1].double() * inv_g
                     Gc = amp[c_g]
                     Fg = F_all[r_g]
                     dn = d_now[r_g]

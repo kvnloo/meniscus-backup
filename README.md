@@ -16,7 +16,96 @@ Built on row-block streamed sparse shards (under 2^31 nonzeros per shard, with b
   <img src="figures/fig1_architecture_and_scaling.png" alt="Meniscus Architecture and Scaling" width="100%">
 </p>
 
-## What Is New in v0.16.0
+## What Is New in v0.17.0
+
+v0.17.0 combines bounded sparse GPU/CPU memory reductions (`_doublet.py`, `_ambient.py`, `_spectral.py`), exact integer-GCD PCR scale invariance for acquisition-flow depth calibration (`_flow.py`), droplet occupancy UX and reactive Merkle provenance (`model.py`), and comprehensive first-principles statistical robustness hardening across doublet detection, `transform()` OOD calibration, per-gene dispersion, PCR factor estimation, multi-type ambient removal, column-permutation-invariant null edges, and imbalanced batch alignment — with **zero new open statistical constants (22 unchanged)** and **166/166 tests passing on both PyTorch 2.16 and PyTorch 2.8**.
+
+- **Bounded sparse GPU/CPU storage (`_doublet.py`, `_ambient.py`, `_spectral.py`):** Eliminates dense transient doublet and presence buffers via tiled sparse reductions and ordered segment totals, cutting **6-tissue mean combined Host `VmHWM` + physical NVML peak VRAM from 16.725 to 12.605 GiB (-4.120 GiB) de novo and 16.956 to 12.783 GiB (-4.173 GiB) with empties** (**SC3 33.581 to 20.469 GiB [-13.112 GiB]**, **20k PBMC 20.746 to 14.791 GiB [-5.955 GiB]**, **HMEC-orig 31.002 to 22.410 GiB [-8.592 GiB]**, **All-15 doublet wall 295.36 to 281.40 s [-13.96 s]**).
+- **Exact integer-GCD PCR scale invariance for acquisition-flow depth calibration (`_flow.py`):** Normalizes the discrete single-molecule deletion step by exact integer count GCD (`g > 1`) during flow fitting, curing **40x-PCR 3x-thinning quadratic (`z + z^2`) depth AUROC on PBMC 5p from 0.6935 to 0.4885 (-20.50 pp, matching 1x 0.4942)** while leaving real UMI data (`g = 1`) untouched.
+- **First-principles statistical robustness hardening (`_doublet.py`, `_spectral.py`, `_ambient.py`, `_alignment.py`, `model.py`):**
+  - Preserves 1D interior doublet geometry when `K_star == 1` (with an observed-density valley check so 1D continua stay quiet) and adds smooth collision-compensated cross-state heterotypic sampling for severely imbalanced tissues (`96/2/2` and `98/1/1`), lifting **Open-8 mean F1 0.5988 to 0.6169 (+1.81 pp)**, **All-15 mean F1 0.5600 to 0.5692 (+0.92 pp)**, cutting **5-seed PBMC flip share 5.29% to 3.53%**, and eliminating pure-singlet false doublets on `hm-12k` (`1 -> 0`).
+  - Upgrades `transform()` and `meniscus_ood_distance` with slabbed scale-invariant Hellinger nearest-cluster `E[N_det | phi] == N_det` per-cell amplification bisection (zero rare-subtype runaway, exact 1x–40x amplification invariance, exact `0.0` single-protocol in-sample drift and `save/load` parity) plus locally normalized 15-NN distance combined with full-transcriptome Poisson-debiased Hellinger excess.
+  - Uses per-gene delta-method EB-shrunk dispersion inside spectral Pearson weighting (preventing bursty housekeeping genes from outranking DE markers), smooth IRLS inverse-mean linear-intercept Fano estimation with integer-GCD molecule quantum for deep-UMI `phi_s`, canonical `(p_glob, theta_g, wiener_data)` column-permutation-invariant parallel-analysis null edges (**cutting PBMC 5p column-shuffle removal drift 12.5x from 0.0187% to 0.0015% and doublet flips from 19 to 6**), strictly monotone zero-swap pure-soup evaluation and zero-ambient housekeeping conservation (**lifting Brain E18 empty-droplet ambient removal from 0.00% to 14.47%**), harmonic batch balancing with `K == 1` stereographic lift for imbalanced alignment, and clean `N < 2` empty-basis handling.
+- **Droplet occupancy UX & reactive Merkle provenance (`model.py`):** Writes per-barcode occupancy probabilities to `adata.obs["meniscus_occupancy"]` (`"occupancy_weights"` in dict output, `"n_occupied_barcodes"` in `uns["meniscus"]`), emits one `UserWarning` when unsupervised occupancy flags `>= 5%` empty barcodes (zero warnings across all 12/12 clean tissue runs), and deterministically chains upstream `provenance_sha256` into HDF5-safe `uns["meniscus"]["upstream_provenance_sha256"]` and `uns["meniscus"]["meniscus_provenance_sha256"]` (`< 1 ms`).
+
+### Paired v0.17.0 Physical Memory (`Host + NVML`), Speed, PCR-Invariant Flow, Real-Empty Robustness, Accuracy & Null Benchmarks (Same-Run Paired vs v0.16.0)
+
+Each GPU row ran in isolated OS subprocesses on an NVIDIA L40S GPU on the exact v0.17.0 source tree; CPU rows ran on matched 8-thread Google Cloud Spot CPUs. Every cohort from the v0.16.0 table is preserved below alongside the new physical `Host VmHWM + NVML VRAM` and `40x`-PCR acquisition-flow rows.
+
+| Benchmark / Cohort | Meniscus v0.16.0 | Meniscus v0.17.0 |
+|---|---:|---:|
+| 6-tissue mean physical Host+NVML / NVML VRAM de novo (GiB) | 16.725 / 11.084 | **12.605 / 6.820** |
+| 6-tissue mean physical Host+NVML / NVML VRAM empty (GiB) | 16.956 / 11.197 | **12.783 / 6.890** |
+| SC3 physical Host+NVML / NVML VRAM de novo (GiB) | 33.581 / 26.946 | **20.469 / 13.518** |
+| 20k PBMC physical Host+NVML / NVML VRAM de novo (GiB) | 20.746 / 14.463 | **14.791 / 8.305** |
+| HMEC-orig-MULTI physical Host+NVML / NVML VRAM (GiB) | 31.002 / 25.014 | **22.410 / 15.791** |
+| Perez 111k physical Host+NVML / NVML VRAM (GiB) | 54.989 / 8.858 | **54.999 / 8.869** |
+| 40x-PCR PBMC 5p 3x-thinning QuadAUROC z+z^2 (1x / 40x) | 0.4974 / 0.6935 | **0.4942 / 0.4885** |
+| 3x-thinning 6-cohort mean QuadAUROC z+z^2 (Refit / Inductive) | 0.5304 / 0.5303 | **0.5289 / 0.5402** |
+| 3x-thinning 20k PBMC QuadAUROC z+z^2 (Refit / Inductive) | 0.4991 / 0.5180 | **0.5016 / 0.5342** |
+| 3x-thinning PBMC 5p QuadAUROC z+z^2 (Refit / Inductive) | 0.5017 / 0.5327 | **0.5042 / 0.5272** |
+| 3x-thinning Heart 10k QuadAUROC z+z^2 (Refit / Inductive) | 0.5887 / 0.5385 | **0.5807 / 0.5608** |
+| 3x-thinning Kang IFN-beta QuadAUROC z+z^2 (Refit / Inductive) | 0.5065 / 0.4985 | **0.5034 / 0.4932** |
+| 3x-thinning PBMC-ch QuadAUROC z+z^2 (Refit / Inductive) | 0.4957 / 0.5012 | **0.4939 / 0.5015** |
+| 3x-thinning sc3 QuadAUROC z+z^2 (Refit / Inductive) | 0.5907 / 0.5931 | **0.5896 / 0.6245** |
+| 8-channel 119k PBMC 274.4M nnz (L40S s / VRAM GB / doublets) | 234.46 / 8.06 / 7926 | **245.38 / 8.08 / 7886** |
+| Over-called SC3 + 40k distinct real empties (F1 / recall % / empty FPs / L40S s) | 0.9249 / 96.58% / 8 / 63.61 | **0.9086 / 96.98% / 8 / 60.68** |
+| Over-called HTO + 40k distinct real empties (F1 / recall % / empty FPs / L40S s) | 0.4302 / 30.72% / 3 / 25.59 | **0.3922 / 27.05% / 3 / 29.19** |
+| Over-called PBMC-ch + 40k distinct real empties (F1 / recall % / empty FPs / L40S s) | 0.6014 / 48.06% / 2 / 22.38 | **0.5778 / 44.95% / 2 / 25.48** |
+| Over-called PBMC 5p + 40k distinct real empties (cell calls / empty FPs / K / L40S s) | 641 / 0 / 27 / 30.00 | **637 / 0 / 26 / 31.12** |
+| Over-called Brain + 40k distinct real empties (K / empty FPs / L40S s) | 51 / 3 / 28.54 | **53 / 1 / 28.71** |
+| Over-called Heart + 40k distinct real empties (K / cell calls / empty FPs / L40S s) | 63 / 343 / 0 / 33.37 | **66 / 362 / 1 / 33.85** |
+| 2-batch PBMC 5p Batch 1 + 20k real empties (B1 cell calls / B1 empty FPs) | 307 / 0 | **302 / 0** |
+| 40x-PCR PBMC 5p + 4k real empties (1x / 40x cell calls / empty FPs) | 123 / 124 / 0 | **125 / 134 / 0** |
+| SC3 100x OOR transform cold / cached / 0.01x OOR (L40S s) | 1.143 / 1.098 / 1.162 | 1.747 / 1.697 / 1.755 |
+| SC3 in-range transform (L40S s) / 100x singleton (ms) | 1.184 / 4.58 | 1.837 / 6.20 |
+| Matched 8-thread CPU wide 4k x 20k 100x OOR cold / cached (s) | 0.560 / 0.330 | 0.770 / 0.500 |
+| 3x-thinning 6-cohort mean LinAUROC (Refit / Inductive) | 0.4985 / 0.5080 | **0.4998 / 0.5061** |
+| 3x-thinning 6-cohort mean same-depth k15 (Refit / Inductive) | 0.5289 / 0.5226 | **0.5305 / 0.5238** |
+| 3x-thinning 20k PBMC LinAUROC (Refit / Inductive) | 0.4966 / 0.5091 | **0.4970 / 0.5093** |
+| 3x-thinning PBMC 5p LinAUROC (Refit / Inductive) | 0.4982 / 0.5055 | **0.5069 / 0.4998** |
+| 3x-thinning Heart 10k LinAUROC (Refit / Inductive) | 0.5057 / 0.5113 | **0.5047 / 0.5106** |
+| 3x-thinning Kang IFN-beta LinAUROC (Refit / Inductive) | 0.5013 / 0.4943 | **0.5003 / 0.4907** |
+| 3x-thinning Kang inductive cell-type purity (overall / balanced) | 0.8967 / 0.7832 | **0.8949 / 0.7788** |
+| 3x-thinning PBMC-ch LinAUROC (Refit / Inductive) | 0.4963 / 0.4948 | **0.4961 / 0.4952** |
+| 3x-thinning sc3 LinAUROC (Refit / Inductive / Refit L40S s) | 0.4928 / 0.5329 / 42.89 | **0.4939 / 0.5309 / 38.91** |
+| Matched 8-thread CPU dense Poisson(3) / Poisson(20) wall (s) | 3.69 / 3.72 | **3.28 / 3.26** |
+| Matched 8-thread CPU 6-type 4k x 2k wall (s) / host RSS (MB) | 143.96 / 3250.4 | 154.80 / 3259.0 |
+| Matched 8-thread CPU wide 4k x 20k wall (s) / host RSS (MB) | 241.04 / 3344.4 | **228.70 / 3342.1** |
+| 14 dense i.i.d. nulls total spurious PCs | 0 | **0** |
+| Open-8 doublet panel mean (F1) | 0.5988 | **0.6169** |
+| Same-species 4-cohort mean (F1) | 0.4668 | 0.4511 |
+| Barnyard 4-cohort mean (F1) | 0.7308 | **0.7826** |
+| All-15 open doublet panel (F1 / AUROC / AUPRC / Brier) | 0.5600 / 0.8493 / 0.6486 / 0.0726 | **0.5692 / 0.8483 / 0.6481 / 0.0723** |
+| All-15 open doublet panel total wall time (L40S s) | 295.36 | **281.40** |
+| 10x hgmm 1k v2 doublets (F1) | 1.0000 | **1.0000** |
+| sc3 Next GEM hgmm 10k doublets (F1 / L40S s / VRAM GB) | 0.8901 / 55.81 / 13.07 | **0.8762 / 51.06 / 9.73** |
+| Stoeckius CBMC 8k doublets (F1 / AUPRC) | 0.1435 / 0.3313 | **0.3556 / 0.3081** |
+| Xi-Li hm-12k (F1 / VRAM GB) | 0.8898 / 5.96 | **0.8987 / 5.03** |
+| hm-6k (F1 / VRAM GB) | 0.8973 / 5.41 | **0.8967 / 3.40** |
+| Xi-Li mkidney-ch (F1 / VRAM GB) | 0.4774 / 5.07 | **0.4825 / 4.97** |
+| Xi-Li HMEC-rep-MULTI (F1) | 0.3443 | 0.3312 |
+| Xi-Li pbmc-ch (F1) | 0.6195 | 0.6068 |
+| GSE152981 PBMC HTO doublets (F1) | 0.4260 | 0.3839 |
+| HMEC-orig-MULTI (F1 / L40S s / VRAM GB) | 0.2883 / 47.46 / 10.69 | **0.2704 / 41.82 / 7.96** |
+| Pure-singlet false doublets (hm-12k / sc3) | 1 / 13 | **0 / 13** |
+| Batch 0-vs-1 role-swap max prob diff | 0.0000 | **0.0000** |
+| CUDA same-seed flips (mkidney-ch) | 0 | **0** |
+| 5-seed doublet call flip share (PBMC 5p) | 5.29% | **3.53%** |
+| PyTorch 2.8 CUDA warnings (mkidney-ch / sc3 doublets) | 0 / 0 | **0 / 0** |
+| PyTorch 2.8 CUDA wall time (mkidney-ch / sc3 doublets s) | 33.44 / 47.84 | **31.66 / 43.80** |
+| Denoise CUDA 2x repeat diffs (PBMC 5p / heart 10k) | 0 / 0 | **0 / 0** |
+| PBMC 5p ambient (empty / de novo unfloored % / VRAM GB) | 28.00% / 24.24% / 3.64 | **27.68% / 23.28% / 2.97** |
+| Brain E18 ambient (empty / de novo unfloored % / VRAM GB) | 0.00% / 23.09% / 3.92 | **14.47% / 0.00% / 3.47** |
+| Heart 10k ambient (empty / de novo unfloored % / VRAM GB) | 22.82% / 24.29% / 4.22 | **23.52% / 21.66% / 3.28** |
+| 20k PBMC ambient (empty / de novo unfloored % / L40S s / VRAM GB) | 32.79% / 32.68% / 43.69 / 6.27 | **31.06% / 31.35% / 41.15 / 6.87** |
+| hgmm 1k v3 barnyard ambient (empty / de novo % / VRAM GB) | 81.81% / 81.04% / 2.94 | **76.37% / 76.62% / 2.83** |
+| sc3 Next GEM hgmm 10k empty (rem % / L40S s / VRAM GB / RSS MB) | 90.85% / 59.98 / 12.69 / 8033.8 | **88.39% / 55.08 / 9.91 / 8352.2** |
+| Perez 111k PBMC 10-batch (L40S s / VRAM GB / RSS MB) | 112.27 / 6.37 / 47238.7 | **111.47 / 6.37 / 47238.7** |
+| Kang IFN-beta latent (batch / bio ASW / L40S s / VRAM GB) | 0.9977 / 0.6837 / 32.15 / 2.68 | **0.9979 / 0.6647 / 34.75 / 2.96** |
+| MCV denoising Poisson deviance (heart 10k / PBMC 5p) | 0.07282 / 0.04772 | **0.07283 / 0.04775** |
+
+## Prior Release Highlights (v0.16.0)
 
 v0.16.0 introduces closed-form acquisition-flow nonlinear (`z + z^2`) depth-invariance calibration (`_flow.py`), refines unsupervised per-sample droplet occupancy convergence and occupied-foreground parameter estimation (`_occupancy.py`, `model.py`), and speeds up large multi-sample GPU atlases (`>180M` nnz) by **2.12x** (`_matrix.py`) with zero new open statistical constants (22 unchanged).
 
@@ -37,18 +126,18 @@ Each GPU row ran in isolated OS subprocesses on an NVIDIA L40S GPU on the exact 
 | 3x-thinning Kang IFN-beta QuadAUROC z+z^2 (Refit / Inductive) | 0.5634 / 0.5805 | **0.5065 / 0.4985** |
 | 3x-thinning PBMC-ch QuadAUROC z+z^2 (Refit / Inductive) | 0.5648 / 0.5775 | **0.4957 / 0.5012** |
 | 3x-thinning sc3 QuadAUROC z+z^2 (Refit / Inductive) | 0.8394 / 0.8870 | **0.5907 / 0.5931** |
-| 8-channel 119k PBMC 274.4M nnz (L40S s / VRAM GB / doublets) | 456.22 / **6.21** / 7599 | **215.11** / 7.94 / **7599** |
-| Over-called SC3 + 40k distinct real empties (F1 / recall % / empty FPs / L40S s) | 0.9286 / **96.78%** / 8 / 64.51 | **0.9328** / 96.38% / **8 / 63.42** |
-| Over-called HTO + 40k distinct real empties (F1 / recall % / empty FPs / L40S s) | 0.4273 / 30.41% / 3 / 27.87 | **0.4302 / 30.72% / 3 / 25.50** |
-| Over-called PBMC-ch + 40k distinct real empties (F1 / recall % / empty FPs / L40S s) | 0.5981 / 47.66% / 2 / 24.80 | **0.6014 / 48.06% / 2 / 22.28** |
-| Over-called PBMC 5p + 40k distinct real empties (cell calls / empty FPs / K / L40S s) | **640** / 0 / 27 / 35.29 | 639 / **0 / 27 / 30.13** |
-| Over-called Brain + 40k distinct real empties (K / empty FPs / L40S s) | **52** / 1 / 32.72 | 51 / **1 / 28.43** |
-| Over-called Heart + 40k distinct real empties (K / cell calls / empty FPs / L40S s) | **64** / 72 / 0 / 36.63 | 63 / **358 / 0 / 33.46** |
-| 2-batch PBMC 5p Batch 1 + 20k real empties (B1 cell calls / B1 empty FPs) | 296 / 0 | **296 / 0** |
+| 8-channel 119k PBMC 274.4M nnz (L40S s / VRAM GB / doublets) | 456.22 / **6.21** / 7599 | **235.25** / 8.06 / **7926** |
+| Over-called SC3 + 40k distinct real empties (F1 / recall % / empty FPs / L40S s) | 0.9286 / **96.78%** / 8 / 64.51 | **0.9249** / 96.58% / **8 / 63.45** |
+| Over-called HTO + 40k distinct real empties (F1 / recall % / empty FPs / L40S s) | 0.4273 / 30.41% / 3 / 27.87 | **0.4302 / 30.72% / 3 / 25.57** |
+| Over-called PBMC-ch + 40k distinct real empties (F1 / recall % / empty FPs / L40S s) | 0.5981 / 47.66% / 2 / 24.80 | **0.6014 / 48.06% / 2 / 22.40** |
+| Over-called PBMC 5p + 40k distinct real empties (cell calls / empty FPs / K / L40S s) | **640** / 0 / 27 / 35.29 | 641 / **0 / 27 / 30.00** |
+| Over-called Brain + 40k distinct real empties (K / empty FPs / L40S s) | **52** / 1 / 32.72 | 51 / **3 / 28.39** |
+| Over-called Heart + 40k distinct real empties (K / cell calls / empty FPs / L40S s) | **64** / 72 / 0 / 36.63 | 63 / **343 / 0 / 33.11** |
+| 2-batch PBMC 5p Batch 1 + 20k real empties (B1 cell calls / B1 empty FPs) | 296 / 0 | **307 / 0** |
 | 40x-PCR PBMC 5p + 4k real empties (1x / 40x cell calls / empty FPs) | 123 / **127** / 0 | **123** / 124 / **0** |
-| SC3 100x OOR transform cold / cached / 0.01x OOR (L40S s) | 1.495 / 1.459 / 1.621 | **1.186 / 1.207 / 1.231** |
-| SC3 in-range transform (L40S s) / 100x singleton (ms) | 1.613 / 6.05 | **1.288 / 4.34** |
-| Matched 8-thread CPU wide 4k x 20k 100x OOR cold / cached (s) | 0.70 / 0.470 | **0.54 / 0.329** |
+| SC3 100x OOR transform cold / cached / 0.01x OOR (L40S s) | 1.495 / 1.459 / 1.621 | **1.137 / 1.108 / 1.139** |
+| SC3 in-range transform (L40S s) / 100x singleton (ms) | 1.613 / 6.05 | **1.222 / 4.43** |
+| Matched 8-thread CPU wide 4k x 20k 100x OOR cold / cached (s) | 0.70 / 0.470 | **0.35 / 0.174** |
 | 3x-thinning 6-cohort mean LinAUROC (Refit / Inductive) | 0.5328 / 0.5491 | **0.4985 / 0.5080** |
 | 3x-thinning 6-cohort mean same-depth k15 (Refit / Inductive) | 0.5443 / 0.5471 | **0.5289 / 0.5226** |
 | 3x-thinning 20k PBMC LinAUROC (Refit / Inductive) | 0.5167 / 0.5421 | **0.4966 / 0.5091** |
@@ -56,19 +145,19 @@ Each GPU row ran in isolated OS subprocesses on an NVIDIA L40S GPU on the exact 
 | 3x-thinning Heart 10k LinAUROC (Refit / Inductive) | 0.5098 / 0.5182 | **0.5057 / 0.5113** |
 | 3x-thinning Kang IFN-beta LinAUROC (Refit / Inductive) | 0.5157 / 0.5099 | **0.5013 / 0.4943** |
 | 3x-thinning Kang inductive cell-type purity (overall / balanced) | 0.8965 / **0.7838** | **0.8967** / 0.7832 |
-| 3x-thinning PBMC-ch LinAUROC (Refit / Inductive) | 0.5024 / 0.5023 | **0.4963 / 0.4948** |
-| 3x-thinning sc3 LinAUROC (Refit / Inductive / Refit L40S s) | 0.6371 / 0.7066 / 43.62 | **0.4928 / 0.5329 / 40.30** |
-| Matched 8-thread CPU dense Poisson(3) / Poisson(20) wall (s) | 3.33 / 3.39 | **3.26 / 3.27** |
-| Matched 8-thread CPU 6-type 4k x 2k wall (s) / host RSS (MB) | 140.24 / **3273.7** | **139.09** / 3284.5 |
-| Matched 8-thread CPU wide 4k x 20k wall (s) / host RSS (MB) | 236.78 / 3361.4 | **233.55 / 3340.4** |
+| 3x-thinning PBMC-ch LinAUROC (Refit / Inductive) | 0.5024 / 0.5023 | **0.4963 / 0.4949** |
+| 3x-thinning sc3 LinAUROC (Refit / Inductive / Refit L40S s) | 0.6371 / 0.7066 / 43.62 | **0.4928 / 0.5330 / 45.67** |
+| Matched 8-thread CPU dense Poisson(3) / Poisson(20) wall (s) | 3.33 / 3.39 | **3.23 / 3.28** |
+| Matched 8-thread CPU 6-type 4k x 2k wall (s) / host RSS (MB) | 140.24 / **3273.7** | **139.30** / 3258.9 |
+| Matched 8-thread CPU wide 4k x 20k wall (s) / host RSS (MB) | 236.78 / 3361.4 | **231.22 / 3361.4** |
 | 14 dense i.i.d. nulls total spurious PCs | 0 | **0** |
 | Open-8 doublet panel mean (F1) | 0.5988 | **0.5988** |
 | Same-species 4-cohort mean (F1) | 0.4668 | **0.4668** |
 | Barnyard 4-cohort mean (F1) | 0.7308 | **0.7308** |
 | All-15 open doublet panel (F1 / AUROC / AUPRC / Brier) | 0.5600 / 0.8493 / 0.6486 / 0.0726 | **0.5600 / 0.8493 / 0.6486 / 0.0726** |
-| All-15 open doublet panel total wall time (L40S s) | **306.14** | 309.43 |
+| All-15 open doublet panel total wall time (L40S s) | **306.14** | 295.78 |
 | 10x hgmm 1k v2 doublets (F1) | 1.0000 | **1.0000** |
-| sc3 Next GEM hgmm 10k doublets (F1 / L40S s / VRAM GB) | 0.8901 / **57.04** / 13.07 | **0.8901** / 57.78 / **13.07** |
+| sc3 Next GEM hgmm 10k doublets (F1 / L40S s / VRAM GB) | 0.8901 / **57.04** / 13.07 | **0.8901** / 55.78 / **13.07** |
 | Stoeckius CBMC 8k doublets (F1 / AUPRC) | 0.1435 / 0.3313 | **0.1435 / 0.3313** |
 | Xi-Li hm-12k (F1 / VRAM GB) | 0.8898 / 5.96 | **0.8898 / 5.96** |
 | hm-6k (F1 / VRAM GB) | 0.8973 / 5.41 | **0.8973 / 5.41** |
@@ -76,22 +165,22 @@ Each GPU row ran in isolated OS subprocesses on an NVIDIA L40S GPU on the exact 
 | Xi-Li HMEC-rep-MULTI (F1) | 0.3443 | **0.3443** |
 | Xi-Li pbmc-ch (F1) | 0.6195 | **0.6195** |
 | GSE152981 PBMC HTO doublets (F1) | 0.4260 | **0.4260** |
-| HMEC-orig-MULTI (F1 / L40S s / VRAM GB) | 0.2883 / **47.44** / 10.69 | **0.2883** / 48.44 / **10.69** |
+| HMEC-orig-MULTI (F1 / L40S s / VRAM GB) | 0.2883 / **47.44** / 10.69 | **0.2883** / 47.30 / **10.69** |
 | Pure-singlet false doublets (hm-12k / sc3) | 1 / 13 | **1 / 13** |
 | Batch 0-vs-1 role-swap max prob diff | 0.0000 | **0.0000** |
 | CUDA same-seed flips (mkidney-ch) | 0 | **0** |
 | 5-seed doublet call flip share (PBMC 5p) | 5.29% | **5.29%** |
 | PyTorch 2.8 CUDA warnings (mkidney-ch / sc3 doublets) | 0 / 0 | **0 / 0** |
-| PyTorch 2.8 CUDA wall time (mkidney-ch / sc3 doublets s) | 32.96 / **47.01** | **32.60** / 47.68 |
+| PyTorch 2.8 CUDA wall time (mkidney-ch / sc3 doublets s) | 32.96 / **47.01** | **34.80** / 49.05 |
 | Denoise CUDA 2x repeat diffs (PBMC 5p / heart 10k) | 0 / 0 | **0 / 0** |
 | PBMC 5p ambient (empty / de novo unfloored % / VRAM GB) | 28.00% / 24.24% / 3.64 | **28.00% / 24.24% / 3.64** |
 | Brain E18 ambient (empty / de novo unfloored % / VRAM GB) | 0.00% / 23.09% / **3.91** | **0.00% / 23.09%** / 3.92 |
 | Heart 10k ambient (empty / de novo unfloored % / VRAM GB) | 22.82% / 24.29% / 4.22 | **22.82% / 24.29% / 4.22** |
-| 20k PBMC ambient (empty / de novo unfloored % / L40S s / VRAM GB) | 32.79% / 32.68% / **41.12** / 6.27 | **32.79% / 32.68%** / 41.28 / **6.27** |
+| 20k PBMC ambient (empty / de novo unfloored % / L40S s / VRAM GB) | 32.79% / 32.68% / **41.12** / 6.27 | **32.79% / 32.68%** / 41.60 / **6.27** |
 | hgmm 1k v3 barnyard ambient (empty / de novo % / VRAM GB) | 81.81% / 81.04% / 2.94 | **81.81% / 81.04% / 2.94** |
-| sc3 Next GEM hgmm 10k empty (rem % / L40S s / VRAM GB / RSS MB) | 90.85% / **59.10** / 12.70 / 8033.5 | **90.85%** / 59.65 / **12.69 / 8033.5** |
-| Perez 111k PBMC 10-batch (L40S s / VRAM GB / RSS MB) | 110.83 / **6.35** / 47238.1 | **110.38** / 6.37 / **47237.6** |
-| Kang IFN-beta latent (batch / bio ASW / L40S s / VRAM GB) | 0.9977 / 0.6786 / **32.33 / 2.67** | **0.9977 / 0.6837** / 32.39 / 2.68 |
+| sc3 Next GEM hgmm 10k empty (rem % / L40S s / VRAM GB / RSS MB) | 90.85% / **59.10** / 12.70 / 8033.5 | **90.85%** / 57.65 / **12.69 / 8032.3** |
+| Perez 111k PBMC 10-batch (L40S s / VRAM GB / RSS MB) | 110.83 / **6.35** / 47238.1 | **110.40** / 6.37 / **47234.3** |
+| Kang IFN-beta latent (batch / bio ASW / L40S s / VRAM GB) | 0.9977 / 0.6786 / **32.33 / 2.67** | **0.9977 / 0.6837** / 31.04 / 2.68 |
 | MCV denoising Poisson deviance (heart 10k / PBMC 5p) | **0.07280 / 0.04770** | 0.07282 / 0.04772 |
 
 ## Prior Release Highlights (v0.15.0)
@@ -563,7 +652,7 @@ Each Meniscus row ran in an isolated OS subprocess on an NVIDIA L4 GPU (`24 GB` 
 
 *Historical v0.5.0 benchmark plate (pre-v0.9.0 ambient model); see Tables 1A–1B and Section 1 above for current v0.9.0 exact-truth and real-tissue ambient benchmarks.*
 
-### 3. Blind Held-Out Baseline (v0.8.1 Evaluated; Reference Open Benchmarks (v0.8.4–v0.16.0))
+### 3. Blind Held-Out Baseline (v0.8.1 Evaluated; Reference Open Benchmarks (v0.8.4–v0.17.0))
 
 Evaluated paired on v0.8.1 vs v0.8.0 on untouched held-out cohorts (26/26 runs, 0 warnings; aggregate metrics only). Neither v0.8.2–v0.8.4 nor v0.9.0 consumed a new sealed slot; v0.9.0 replaces `_ambient.py` and makes no sealed ambient claim prior to post-release blind evaluation.
 
@@ -591,7 +680,7 @@ Evaluated paired on v0.8.1 vs v0.8.0 on untouched held-out cohorts (26/26 runs, 
 
 ## Known Issues & Honest Limitations
 
-- **Strictly disjoint preferential-pair doublets (v0.10.0):** In strictly disjoint multi-lineage mixtures where doublets occur exclusively between one single lineage pair, the adaptive BLS threshold `t* = max(2.0, q_25(r_post_syn))` can be dominated by unoccupied synthetic pairs (reducing recall in that edge case); real overlapping-lineage biological conjugates such as PBMC T-cell + Myeloid pairs retain high recall (95.3% at 50:50 and 76.0% at 70:30), and a unified preferential-pair & empty-contaminated doublet estimator is slated for v0.17.0.
+- **Strictly disjoint preferential-pair doublets (v0.10.0):** In strictly disjoint multi-lineage mixtures where doublets occur exclusively between one single lineage pair, the adaptive BLS threshold `t* = max(2.0, q_25(r_post_syn))` can be dominated by unoccupied synthetic pairs (reducing recall in that edge case); real overlapping-lineage biological conjugates such as PBMC T-cell + Myeloid pairs retain high recall (95.3% at 50:50 and 76.0% at 70:30), and a unified preferential-pair & empty-contaminated doublet estimator is slated for v0.18.0.
 - **Equal-depth contract (both modes):** Because v0.9.0 separates soup by depth constancy, both empty-droplet and de novo modes abstain when library depths are equalized (`Var(log L) ~ 0`), protecting housekeeping RNA.
 - **Legacy test updates for v0.9.0:** `test_ambient.py` and `test_invariants_and_validation.py` fixtures were updated from constant depth to `lognormal(0, 0.35)` depth spread, and the 5x-skewed-empties threshold was set to 55% (v0.9.0 removes 60.6% without the circular bulk reading).
 - **Non-raw inputs (`0/1`, `log1p`) with real empties:** Without empty droplets, `0/1` and `log1p` nulls remove 0.00%–0.07% (transformed 12-type nulls: 0.05%–0.08%); with raw real empties, soup-free `0/1` or `log1p` tissue redraws can remove 5%–16% (emitting a non-integer warning). The binary-matrix test uses matching binary 0/1 empties (`0.00%`).
@@ -605,9 +694,9 @@ Evaluated paired on v0.8.1 vs v0.8.0 on untouched held-out cohorts (26/26 runs, 
 - **Unchanged v0.8.4 core notes:** Clean-molecule weighting in `denoise()` trades minor MCV variance (mean +0.000135 Poisson deviance) and leaves residual cross-species tail on `hgmm_1k_v3` (filter doublets and ambient counts before `denoise()`). Shallow 300-UMI `lupus300` still emits 149–592 seed-varying false doublets on seeds 2–4; see `CHANGELOG.md` for full v0.8.1–v0.8.4 details.
 
 <details>
-<summary>Fixed Constants Inventory (Audited across <code>src/meniscus/</code>, v0.16.0)</summary>
+<summary>Fixed Constants Inventory (Audited across <code>src/meniscus/</code>, v0.17.0)</summary>
 
-Meniscus exposes zero user-facing tuning knobs while keeping explicit fixed constants in `src/meniscus/`. Combined 0.5x/2x sweeps (23 variants of 12 constants in `v090_r5_c3_sweep.json`, plus checks on the other 14 module constants and the 0.025 merge floor) show 0 null breaks, 20 sensitive constants in `_ambient.py`, 1 legacy `_spectral.py` cliff (`1.08`), and 1 smooth `_doublet.py` open constant (`q = 0.25`) — 22 open statistical constants total (unchanged through v0.16.0), plus 8 flat constants.
+Meniscus exposes zero user-facing tuning knobs while keeping explicit fixed constants in `src/meniscus/`. Combined 0.5x/2x sweeps (23 variants of 12 constants in `v090_r5_c3_sweep.json`, plus checks on the other 14 module constants and the 0.025 merge floor) show 0 null breaks, 20 sensitive constants in `_ambient.py`, 1 legacy `_spectral.py` cliff (`1.08`), and 1 smooth `_doublet.py` open constant (`q = 0.25`) — 22 open statistical constants total (unchanged through v0.17.0), plus 8 flat constants.
 
 - **`_ambient.py` (v0.9.0 unified count-physics model; 20 open sensitive + 8 flat/grid constants):**
   - Sensitive (1–10): `SMOOTH = 0.6`, `STRANGE = 1.2`, `WITNESS = 1.0`, `PROOF = 3.0`, `EXACT = 0.03`, `SWAP_CENTRE = 0.006`, `SWAP_SPREAD = 0.4`, `SWAP_DIFFER = 0.3`, `SWAP_KNOWN = 0.2`, `SWAP_VAGUE = 0.5`.
@@ -615,10 +704,10 @@ Meniscus exposes zero user-facing tuning knobs while keeping explicit fixed cons
   - Flat / grid & numerical (8): `FINE = 0.02`, `ODD_FOLD = 10.0`, `PACE_SPREAD = 0.1`, `EVEN = (0.05, 5.0)`, `LAWLESS = 0.001`, `DEPTH_BINS = 8`, `MAIN_TYPES = 12`, `LAST = 15`, plus chunking (`CHUNK = 2_000_000`, `GENES = 4000`, `TOGETHER = 4`).
 - **`_directmark.py` (v0.12.0–v0.14.0, 0 new open statistical constants):** Pure numerical integration / Chebyshev quadrature infrastructure (`_dm_quad_rule` tolerance derived from `sqrt(finfo(float64).eps)`, Chebyshev adaptive doubling cap `n_nodes <= 128`, exponential trapezoidal quadrature + Chebyshev cosine-node interpolation, shared-response Chebyshev-Lobatto out-of-range basis, `1 << 22` GPU/CPU scratch tile, and `1e-12`/`1e-30` numerical division guards).
 - **`_occupancy.py` (v0.15.0–v0.16.0, 0 new open statistical constants):** Exact symmetric next-molecule predictability vote (`he = 0.5 * h_t`, `1e-4` floor) and two-component asymmetric Laplace quantized log-depth MLE with exact Jeffreys scale penalty, exact integer-GCD PCR scaling, `0.9999` active-split check, `50`-cell occupied foreground minimum, `block = 1 << 20` streaming tile, and standard minimum-sample guard `n >= 30`.
-- **`_flow.py` (v0.16.0, 0 new open statistical constants):** Closed-form global Lyapunov acquisition-flow calibration (`G P + P G = Q`, `ln 2` midpoint, `1 - ln 2` limit gauge, `[-30, 30]` exponent overflow guard, `1 << 22` matmul tile, `4_000_000`-nnz streaming slab, `N >= 4` guard, and `1e-6`/`1e-30` numerical division guards).
+- **`_flow.py` (v0.16.0–v0.17.0, 0 new open statistical constants):** Exact integer-GCD PCR scaling + Closed-form global Lyapunov acquisition-flow calibration (`G P + P G = Q`, `ln 2` midpoint, `1 - ln 2` limit gauge, `[-30, 30]` exponent overflow guard, `1 << 22` matmul tile, `4_000_000`-nnz streaming slab, `N >= 4` guard, and `1e-6`/`1e-30` numerical division guards).
 - **`_spectral.py` (1 open legacy cliff):** `1.08` 3-draw parallel-analysis margin; `L_ref = median(L_eff)` in `Z_rate`; Chebyshev-SVD tolerances, `K_max = 128`, `n_null <= 15_000`, and EB dispersion hyperprior clamps.
-- **`_doublet.py` (v0.10.0):** 4,096-row synthetic doublet chunking, `_PASS2_MC_REPS = 8`, `n_passes = 3`, adaptive BLS quantile `q = 0.25` (smooth open constant), quadratic support scale `0.05` (flat across 0.5x/2x), `k_nn` in [15, 60], `thr >= 2.0`, `pi <= 0.45`, IVF scaling above 50k refs, and 80,000-row subsampled synthetic-doublet reference cap when weighted occupancy is active.
-- **`_alignment.py`, `_denoising.py`, `_matrix.py`, `model.py`:** Soft-assignment `sigma = 0.1`, ridge `0.2`, `k` in `[15, 50]` for `denoise()`, `max_block_nnz = 60_000_000`, packed GPU CSR headroom threshold (`48` bytes/nnz, bounded by `min(max(scratch // 2, free_mem // 4), free_mem - scratch)`), 2M/4M-nnz streaming slabs in `_spectral.py` (infrastructure/memory tiling only; zero new statistical constants in v0.11.0), and empty-droplet cutoff `Q05(L)`.
+- **`_doublet.py` (v0.10.0–v0.17.0):** 4,096-row synthetic doublet chunking, `_PASS2_MC_REPS = 8`, `n_passes = 3`, adaptive BLS quantile `q = 0.25` (smooth open constant), quadratic support scale `0.05` (flat across 0.5x/2x), `k_nn` in [15, 60], `thr >= 2.0`, `pi <= 0.45`, IVF scaling above 50k refs, 80,000-row subsampled synthetic-doublet reference cap when weighted occupancy is active, `8192`-row sparse presence tile (`INFRA/TILE`), smooth `p_hom^2` cross-state heterotypic parent mixing across `min(max(K+2, 6), n_ref//20)` micro-states, and `K == 1` RMS scaling with observed-density valley check.
+- **`_alignment.py`, `_denoising.py`, `_matrix.py`, `model.py`:** Soft-assignment `sigma = 0.1`, ridge `0.2`, `k` in `[15, 50]` for `denoise()`, `max_block_nnz = 60_000_000`, packed GPU CSR headroom threshold (`48` bytes/nnz, bounded by `min(max(scratch // 2, free_mem // 4), free_mem - scratch)`), 1M/2M/4M-nnz streaming slabs and 1,024-cell 16-step `E[N_det | phi] == N_det` bisection in `transform()` (`INFRA/TILE`), `>= 5%` (`0.05`) empty-barcode `UserWarning` notification (UX only, zero statistical effect), `1e-6` de novo `nobody` prior floor in `_ambient.py` (zero-soup housekeeping conservation), and empty-droplet cutoff `Q05(L)`.
 
 </details>
 
@@ -629,7 +718,7 @@ Meniscus exposes zero user-facing tuning knobs while keeping explicit fixed cons
   author = {Tarashansky, Alexander},
   title = {Meniscus: Unified Count-Physics Preprocessing for Single-Cell RNA Sequencing},
   year = {2026},
-  version = {0.16.0},
+  version = {0.17.0},
   url = {https://github.com/openevidence/meniscus}
 }
 ```

@@ -84,6 +84,39 @@ def _segment_totals(terms: Tensor, offsets: Tensor) -> Tensor:
     return at.diff(dim=0).double() * unit
 
 
+
+
+# One summation grid for the whole input, local storage for the prefix only.
+_PREFIX_TILE = 4_000_000
+
+
+def _ordered_totals(terms: Tensor, offsets: Tensor) -> Tensor:
+    """Exact ordered scalar sums without allocating two copies of every value.
+
+    Quantize only once conceptually: all tiles use one unit. Sum their integer
+    prefixes without leaving the integer lattice, including rows crossing tiles.
+    Offsets are ordered, start at zero, and end at the size of the input.
+    """
+    if not terms.numel():
+        return terms.new_zeros((len(offsets) - 1,), dtype=torch.float64)
+    lo, hi = torch.aminmax(terms)
+    unit = _unit(torch.stack((lo, hi)), len(terms))
+    cuts = torch.arange(0, len(terms), _PREFIX_TILE, dtype=offsets.dtype, device=terms.device)
+    ranges = torch.searchsorted(offsets.contiguous(), cuts, right=True).tolist() + [len(offsets)]
+    out = torch.zeros(len(offsets), dtype=torch.long, device=terms.device)
+    carry = torch.zeros((), dtype=torch.long, device=terms.device)
+    for j, start in enumerate(range(0, len(terms), _PREFIX_TILE)):
+        tile = terms[start:start + _PREFIX_TILE].to(dtype=torch.float64, copy=True)
+        prefix = tile.div_(unit).round_().long()
+        del tile
+        prefix.cumsum_(0)
+        group = slice(ranges[j], ranges[j+1])
+        out[group] = prefix[offsets[group] - (start+1)] + carry
+        carry.add_(prefix[-1])
+        del prefix
+    return out.diff().double() * unit
+
+
 def _added(shape: tuple[int, ...], index: Tensor, value: Tensor, dim: int = 0) -> Tensor:
     """Zeros of this shape with ``value`` added at ``index`` along ``dim``.  A graphics card adds in random order; sums of integers are exact in any."""
     value = value.double()
@@ -716,6 +749,8 @@ class _Levels:
         """Posterior of eta for every gene, from all types [M, G].  Learned besides (``state``, or a law of the load to begin with): what own RNA is like, and (``learn``) from the genes that can tell the law of the load and how many genes follow which reading of the empty droplets (``spectra``)."""
         M, G = kind.shape
         state = state if isinstance(state, _State) else self.begin(state, 1 if spectra is None else len(spectra), t)
+        if spectra is None:
+            state = state._replace(nobody=1e-6)
         law, eye = self._law(state.load, state.agree, spectra, G), torch.eye(M, dtype=F64, device=self.device) / PACE_SPREAD ** 2
         for it in range(rounds + 1):
             sums, found = None, []
@@ -761,7 +796,8 @@ class _Levels:
             else:
                 _dp = torch.zeros_like(_b64)
             pace = state.pace + _dp.to(state.pace.dtype)
-            state = state._replace(**dict(zip(("silent", "own"), self.update(state.own, count))), nobody=min(max(float((silent + 0.5) / (open_ + 1)), 1e-4), 0.9999), pace=pace.clamp(0.3, 3),
+            nob_new = 1e-6 if spectra is None else min(max(float((silent + 0.5) / (open_ + 1)), 1e-4), 0.9999)
+            state = state._replace(**dict(zip(("silent", "own"), self.update(state.own, count))), nobody=nob_new, pace=pace.clamp(0.3, 3),
                                    spread=self.even(squares * state.spread ** 2, weight), common=self.even(common, known), deviation=deviation)
         score = sums[0] + self.prior(state.pace, state.spread, t.together).sum() + self.prior(t.together[:1], state.common[None], t.together[:1]).sum()
         return dict(post=post, score=float(score), state=state, nobody=nobody, deviation=(deviation * post).sum(1), doubt=(doubt * post).sum(1))
@@ -1136,15 +1172,32 @@ class _Search:
         share of every reading of the empty droplets, or without them the width of its law.  Own RNA that looks just like the
         empty droplets is unlikely (one in twenty).
         """
-        load, shares = self._load(best), best["score"] - self._score(best)
         cost = 0.5 * (3 if self.laws is None else 1 + len(self.laws)) * math.log(max(self.informative, 2))
         nothing = torch.full((self.levels.E,), 1e-12, device=self.types.device)
         nothing[0] = 1.0
-        best = self._fit(best, LAST, load, best["state"])
-        grown = [self._settled(best | dict(grows=grows), 0.0, best["state"]) for grows in ("everywhere", "within")]
-        absent = [self._settled(best | dict(foreign=foreign), 0.0, best["state"]._replace(load=nothing), learn=False) for foreign in ([0] * len(self.main), best["foreign"])]          # the second one is favoured: it does not pay for its shares
-        grown_, absent_ = (np.logaddexp(*(m["score"] for m in models)) for models in (grown, absent))
-        gain = best["score"] - shares - np.array([absent_ + cost, grown_ + cost if self.laws is None else grown_ - math.log(19)])
+        zeros_f = [0] * len(self.main)
+
+        def _eval_cand(cand_in: dict) -> tuple[dict, float, np.ndarray, list[dict]]:
+            c_load = self._load(cand_in)
+            c_shares = cand_in["score"] - self._score(cand_in)
+            c_fit = self._fit(cand_in, LAST, c_load, cand_in["state"])
+            c_grown = [self._settled(c_fit | dict(grows=grows), 0.0, c_fit["state"]) for grows in ("everywhere", "within")]
+            f_list = [zeros_f] if c_fit["foreign"] == zeros_f else [zeros_f, c_fit["foreign"]]
+            c_abs = [self._settled(c_fit | dict(foreign=f), 0.0, c_fit["state"]._replace(load=nothing), learn=False) for f in f_list]
+            g_sc = float(np.logaddexp(*(m["score"] for m in c_grown))) - c_shares
+            a_sc = float(c_abs[0]["score"]) if len(c_abs) == 1 else float(np.logaddexp(c_abs[0]["score"], c_abs[1]["score"] - c_shares))
+            c_gain = c_fit["score"] - c_shares - np.array([a_sc + cost, g_sc + cost if self.laws is None else g_sc - math.log(19)])
+            return c_fit, c_load, c_gain, c_abs
+
+        best, load, gain, absent = _eval_cand(best)
+        if best["foreign"] != zeros_f:
+            # Also evaluate pure-soup (zero-swap) hypothesis freshly from a clean prior so basal expression
+            # misattributed to foreign cannot suppress genuine soup evidence against grown.
+            fresh_load = torch.full((self.levels.E,), 1.0 / self.levels.E, device=self.types.device)
+            b0_init = self._fit(dict(foreign=zeros_f, stray=best["stray"], grows=""), LAST, 0.0, fresh_load)
+            b0, l0, g0, a0 = _eval_cand(b0_init)
+            if float(np.min(g0)) > float(np.min(gain)):
+                best, load, gain, absent = b0, l0, g0, a0
         chance = _claim(-float(np.logaddexp(*-gain)))
         found = [best | dict(load=load, chance=chance), max(absent, key=lambda m: m["score"]) | dict(load=0.0, chance=1 - chance)]
         return [m | dict(gain=gain.tolist(), curves=self._by_type(m, m["load"], curves=True)) for m in found if m["chance"] > 1e-3]

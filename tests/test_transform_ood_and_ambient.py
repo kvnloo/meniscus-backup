@@ -29,10 +29,14 @@ def test_multibatch_transform_ood_and_label_transfer_parity():
     m = Meniscus(device="cpu", seed=0)
     out = m.fit_transform(X, batch_idx=batches)
     assert not hasattr(m, "Z_raw_ref_")
+    q_b0 = m.transform(X[batches == 0])
     q_b1 = m.transform(X[batches == 1])
 
+    ood_b0 = float(q_b0["ood_distance"].mean())
     ood_b1 = float(q_b1["ood_distance"].mean())
-    assert ood_b1 < 0.15, f"Batch-1 OOD inflated due to unaligned Z_ref_ mismatch: {ood_b1:.3f}"
+    assert ood_b1 < 1.5 and abs(ood_b1 - ood_b0) < 0.35, (
+        f"Batch-1 locally-normalized OOD mismatched Batch-0: b0={ood_b0:.3f}, b1={ood_b1:.3f}"
+    )
 
     from meniscus._doublet import gpu_batched_knn
     d_aligned, _ = gpu_batched_knn(torch.tensor(q_b1["Z"]), m.Z_ref_, k=15)
