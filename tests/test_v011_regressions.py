@@ -69,7 +69,7 @@ def test_row_median_bit_exact_and_torch_version_ge(monkeypatch):
         assert den._torch_version_ge(2, 9) is exp, f"Failed for {ver}"
 
 
-def test_ambient_contracted_seen_and_lazy_merge_exact_parity():
+def test_lazy_merge_exact_parity():
     """Lazy Hellinger-JSD merging matches eager excess_jsd on adversarial ties and multi-cluster count matrices."""
     rng = np.random.default_rng(19)
     G = 400
@@ -97,44 +97,6 @@ def test_ambient_contracted_seen_and_lazy_merge_exact_parity():
                 pm = 0.5 * (pa + pb)
                 jsd = 0.5 * np.sum(np.where(pa > 0, pa * np.log(np.maximum(pa, 1e-30) / np.maximum(pm, 1e-30)), 0.0)) + 0.5 * np.sum(np.where(pb > 0, pb * np.log(np.maximum(pb, 1e-30) / np.maximum(pm, 1e-30)), 0.0))
                 assert jsd > 0.02, f"Unmerged pair had tiny JSD {jsd:.4f}"
-
-
-
-    # Direct seen_together_contracted vs seen() + together() exact parity (T=2, V=3, G=5)
-    L_mod = amb._Levels(reach=4.0, device=torch.device("cpu"))
-    T_s, V_s, G_s = 2, 3, 5
-    B_s, E_s, J_s, P_s = T_s * V_s, L_mod.E, L_mod.J, L_mod.pieces.shape[1]
-    gen_s = torch.Generator().manual_seed(17)
-    rate = torch.rand((B_s, G_s, J_s), generator=gen_s).clamp(min=1e-4)
-    t_tab = amb._Tables(
-        level=torch.randn((B_s, G_s, E_s), generator=gen_s),
-        where=torch.rand((B_s, G_s, E_s), generator=gen_s) * float(J_s - 2),
-        slope=torch.rand((B_s, G_s, E_s), generator=gen_s),
-        exponent=torch.randn((B_s, G_s, 1), generator=gen_s) * 0.3,
-        error=torch.full((B_s, G_s, 1), 0.1),
-        together=torch.ones(B_s),
-        stray=0.3,
-        grows=False,
-    )
-    kind = torch.randint(0, 3, (B_s, G_s), generator=gen_s)
-    silent = torch.full((B_s, 3), 0.35)
-    own = torch.full((B_s, 3, P_s), 1.0 / float(P_s))
-    pace = torch.full((B_s,), 0.8)
-    spread = torch.full((B_s,), 0.25)
-    dev_t = torch.randn((G_s, E_s), generator=gen_s) * 0.1
-    rest = torch.randn((7, T_s, G_s, E_s), generator=gen_s) * 0.2
-    nobody = 0.2
-    common = torch.tensor(0.25)
-    parts_b, makes_ref, _ = L_mod.seen(rate, t_tab, kind, silent, own, pace, spread, dev_t)
-    parts_ref = rest.unsqueeze(2) + parts_b.view(7, T_s, V_s, G_s, E_s)
-    ll_ref, ev_ref, _, _ = L_mod.together(parts_ref, nobody, common, dev_t, False)
-    mine_fast, made_fast, _, seen_fast = L_mod.seen_together_contracted(
-        rate, t_tab, kind, silent, own, pace, spread, dev_t, rest, nobody, common, V_s, keep=True
-    )
-    assert torch.allclose(ll_ref.view(B_s, G_s, E_s), seen_fast, atol=1e-5, rtol=1e-5), f"seen mismatch: {(ll_ref.view(B_s, G_s, E_s) - seen_fast).abs().max()}"
-    assert torch.allclose(parts_b, mine_fast, atol=1e-5, rtol=1e-5), f"mine mismatch: {(parts_b - mine_fast).abs().max()}"
-    made_ref = torch.where((kind > 0)[..., None], makes_ref, ev_ref.view(B_s, G_s, E_s))
-    assert torch.allclose(made_ref, made_fast, atol=1e-5, rtol=1e-5), f"made mismatch: {(made_ref - made_fast).abs().max()}"
 
 
 def test_denoise_iter_early_break_and_rowblockmatrix_zero_stripping():

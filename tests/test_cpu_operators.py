@@ -68,72 +68,6 @@ def test_sparse_totals_and_quantized_zeros():
         same_bits(v, amb._added((6,), index, events.double()).float())
 
 
-def test_peer_derivatives_retain_positive_zero():
-    levels = amb._Levels(4., torch.device('cpu'))
-    n, g = 4, 71
-    rate = torch.ones((n, g, levels.J))
-    kind = (torch.arange(g) % 3)[None].expand(n, -1)
-    shape = (n, g, levels.E)
-    table = amb._Tables(torch.full(shape, 1000.), torch.ones(shape), torch.ones(shape),
-                        -torch.ones((n, g, 1)), torch.ones((n, g, 1)), torch.ones(n), .2, False)
-    state = levels.begin(torch.ones(levels.E), 1, table)
-    parts, makes, density = levels.seen(rate, table, kind, state.silent, state.own,
-                                       state.pace, state.spread, state.deviation)
-    truth = levels.together(parts.sum(1), state.nobody, state.common, state.deviation, False)
-    made = torch.where((kind > 0)[..., None], makes, truth[1])
-    expected = (*truth, made, parts[1] + truth[1] * parts[5], parts[2] + truth[1] * parts[6],
-                (density * rate).sum(-1))
-    actual = amb._peer_sum(levels, rate, table, kind, state, state.deviation)
-    for got, want in zip(actual, expected):
-        same_bits(got, want)
-
-
-def test_conditional_likelihood_keeps_full_nonlinear_width():
-    levels = amb._Levels(9., torch.device('cpu'))
-    t, v, g = 2, 7, 129
-    gen = torch.Generator().manual_seed(4321)
-
-    def rand(*shape):
-        return torch.rand(shape, generator=gen)
-
-    types = torch.arange(t)
-    pick = types.repeat_interleave(v)
-    kind = torch.randint(0, 3, (t, g), generator=gen)
-    rate = levels.rates(rand(t, g).double() * 500, torch.full((t,), 100.), rand(g).double())
-    width = len(amb.SHARES_OF_SOUP)
-    growth = amb._Growth(rand(t, g), .1 + rand(t, g), rand(t, g),
-                         rand(t, width), rand(t).double(), rand(t, width))
-    vague, more = rand(g), .01 * rand(t * v, 1)
-    rest, law = rand(7, t, g, levels.E), -rand(g, levels.E)
-    state = amb._State(rand(t, 3), rand(t, 3, levels.pieces.shape[1]), .25, rand(levels.E),
-                       torch.ones(1), rand(t), .25 * rand(t), torch.tensor(.25), .1 * rand(g, levels.E))
-    state = state._replace(own=state.own / state.own.sum(-1, keepdim=True))
-    first = tuple(r[pick] for r in rate)
-    tables = levels.tables(first, .2, amb._Growth(*(r[pick] for r in growth)), more, vague)
-    silent, own = state.silent[pick], state.own[pick]
-    work = torch.empty_like(first[0])
-    apply = amb._variant_block(
-        levels, rate[0], tables, kind[pick], state.pace[pick], state.spread[pick],
-        state.deviation, rest, state.nobody, state.common, v, work,
-    )
-    for i in range(4):
-        mine, m, n, seen = levels.seen_together_contracted(
-            first[0], tables, kind[pick], silent, own, state.pace[pick], state.spread[pick],
-            state.deviation, rest, state.nobody, state.common, v, keep=(i == 3),
-        )
-        basis = torch.einsum("bkp,kpj->bkj", own, levels.pieces)
-        for got, expected in zip(apply(silent, basis, i == 3), (mine, m, n, seen)):
-            if expected is None:
-                assert got is None
-            else:
-                same_bits(got, expected)
-        if i < 3:
-            made = (m * torch.softmax(law + seen, -1)).sum(-1)
-            count = levels.count(first[0], None, made, kind[pick], norm=n)
-            same_bits(levels.count(rate[0], None, made, kind[pick], norm=n, work=work), count)
-            silent, own = levels.update(own, count)
-
-
 def test_sparse_gram_promotes_before_quantizing(monkeypatch):
     gen = torch.Generator().manual_seed(595)
     rows = torch.randint(0, 12, (69,), generator=gen)
@@ -147,45 +81,6 @@ def test_sparse_gram_promotes_before_quantizing(monkeypatch):
             w = weights * scale
             full = amb._added((5, basis.shape[1]), genes, w[:, None] * basis[rows])
             same_bits(spec._gram_rows(5, genes, rows, w, basis), full)
-
-
-@pytest.mark.parametrize('types, genes', [(2, 1), (3, 1), (3, 13), (8, 350)])
-def test_curvature_uses_the_full_ordered_reduction(types, genes):
-    import torch.backends.opt_einsum as oe
-
-    gen = torch.Generator().manual_seed(55)
-    b = torch.rand(types, genes, 131, generator=gen)
-    b[::2].mul_(1e-6)
-    weight = torch.randn(genes, 131, generator=gen)
-    storage = b.new_empty(types * types * (genes + 3) * 131)
-    with oe.flags(enabled=False):
-        original = torch.einsum("age,bge,ge->ab", b, b, weight)
-        same_bits(amb._curvature(b, weight, storage), original)
-    if oe.is_available():
-        with oe.flags(enabled=True):
-            original = torch.einsum("age,bge,ge->ab", b, b, weight)
-            same_bits(amb._curvature(b, weight), original)
-
-
-def test_reverse_positions_and_all_norms():
-    gen = torch.Generator().manual_seed(290)
-    levels = amb._Levels(9., torch.device("cpu"))
-    t, genes = 3, 241
-    k = torch.randint(3, (t, genes), generator=gen)
-    rates = torch.randn(t, 2 * genes, levels.J, generator=gen)[:, ::2].abs()
-    seed = torch.rand(t, levels.E, 2 * genes, generator=gen) * (levels.J + 2) - 1
-    for positions in (seed.transpose(1, 2)[:, ::2], seed[:, None, :, 0].expand(t, genes, -1)):
-        prior = torch.rand(t, 3, levels.pieces.shape[1], generator=gen)
-        values = torch.einsum("bkp,kpj->bkj", prior, levels.pieces)
-        table = rates * levels.density(prior, k)
-        upper = amb._upper(table)
-        y = amb._read(upper, positions) @ levels._filter(.2, table.dtype)
-        normalizer = upper[..., 0]
-        simple = levels._from(table, positions, .2, return_norm=True)
-        loop = amb._upper_map(levels, rates, k, positions, .2)(values)
-        for value, norm in (simple, loop):
-            same_bits(value, y)
-            same_bits(norm, normalizer)
 
 
 @pytest.mark.parametrize('dtype,transposed', [(torch.float32, True), (torch.float64, False)])
@@ -243,40 +138,6 @@ def test_residual_storage_is_exact_bounded_and_in_input_order(chunk, retained):
     assert 0 < memory <= 48 * chunk
     np.testing.assert_array_equal(y.toarray()[order][:, active], mat._extract_row_slice_csr(0, mat.n_obs).toarray())
 
-
-@pytest.mark.parametrize("seed,t,v,g,grid", [(135, 4, 10, 1, False), (134, 4, 3, 17, True), (162, 3, 4, 3, False)])
-def test_full_width_shared_likelihood_matches_unfactored(seed, t, v, g, grid):
-    # A CPU vector kernel and its scalar tail can round log(1+exp(x))
-    # differently. Using identical entries is not enough: width matters.
-    gen = torch.Generator().manual_seed(seed)
-    lev = amb._Levels([4., 9.][seed % 2], torch.device("cpu"))
-    b, e, j, p = t * v, lev.E, lev.J, lev.pieces.shape[1]
-    def uniform(*s):
-        return torch.rand(s, generator=gen)
-    def normal(*s):
-        return torch.randn(s, generator=gen)
-    rate = uniform(b, g, j).log().exp().clamp(min=1e-12)
-    rate[:, ::5, :j // 2] = 1e-12
-    tab = amb._Tables(normal(b, g, e).mul_(5).clamp_(-50, 20),
-                      uniform(b, 1 if grid else g, e).mul_(j + 4).sub_(2).expand(-1, g, -1),
-                      uniform(b, g, e), normal(b, g, 1) * .3, uniform(b, g, 1).square().clamp(min=1e-8),
-                      torch.ones(b), amb.STRAY[seed % 4], False)
-    kind = torch.randint(0, len(lev.pieces), (b, g), generator=gen)
-    silent = uniform(b, 3).clamp_(1e-4, .9999)
-    own = uniform(b, 3, p)
-    own /= own.sum(-1, keepdim=True)
-    args = (uniform(b).double() + .5, (uniform(b) * .15 + .02).double(), normal(g, e) * .1,
-            normal(7, t, g, e) * .2, .2, torch.tensor(.25, dtype=torch.float64), v)
-    apply = amb._variant_block(lev, rate, tab, kind, *args)
-    for put in (True, False):
-        old = lev.seen_together_contracted(rate, tab, kind, silent, own, *args, keep=put)
-        new = apply(silent, torch.einsum("bkp,kpj->bkj", own, lev.pieces), put)
-        for u, w in zip(old, new):
-            if u is None:
-                assert w is None
-            else:
-                same_bits(u, w)
-        silent = silent.flip([0])
 
 @pytest.mark.parametrize("size", [17, 8192])
 def test_segmented_likelihood_sums_preserve_rounding_and_signs(size):

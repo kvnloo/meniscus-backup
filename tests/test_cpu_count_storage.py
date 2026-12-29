@@ -50,11 +50,17 @@ def test_sparse_and_ragged_dyadic_count_recurrence():
             assert torch.equal(ps.view(torch.int64), proposed[1].view(torch.int64))
         state = SimpleNamespace(G=g, device=cell.device)
         a._Types._histogram(state, blocks, cell, w)
-        assert torch.equal(state._w.view(torch.int64), ps[:, 0].view(torch.int64))
         assert torch.equal(state._cell, ks // 512 // g)
         assert torch.equal(state._gene, ks // 512 % g)
-        assert torch.equal(state._pair, state._cell // a.DEPTH_BINS * g + state._gene)
-        assert torch.equal(state._x.view(torch.int64), (ps[:, 1] / ps[:, 0].clamp(min=1e-300)).view(torch.int64))
+        if proposed is not None:
+            assert torch.equal(state._w.view(torch.int64), ps[:, 0].view(torch.int64))
+            assert torch.equal(state._x.view(torch.int64), (ps[:, 1] / ps[:, 0].clamp(min=1e-300)).view(torch.int64))
+        else:                                                                  # without the table blocks are put together in another order: equal up to the grid that sums are taken on
+            terms = torch.stack([w[r].double(), w[r].double() * x.double()], 1).abs()
+            grid = float(terms.max()) * len(r) ** 2 * 2. ** -62
+            sure = ps[:, 0] > 1e6 * grid
+            assert bool(((state._w - ps[:, 0]).abs() <= grid).all())
+            assert bool(((state._x * state._w - ps[:, 1]).abs()[sure] <= grid + 1e-12 * ps[sure, 1].abs()).all())
 
 
 def test_sparse_group_uses_sparse_space_before_allocating_endpoints(monkeypatch):

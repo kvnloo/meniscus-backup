@@ -5,60 +5,11 @@ import numpy as np
 import scipy.sparse as sp
 import torch
 
-import meniscus._ambient as amb
 from meniscus import Meniscus
 from meniscus._directmark import directmark_rate_svd
 from meniscus._matrix import RowBlockMatrix
 from meniscus._spectral import _build_int32_csr_forward
 
-
-def test_ambient_singular_hessian_hardening():
-    """Ambient EM pace update recovers cleanly without LinAlgError when the Newton Hessian is singular or non-finite."""
-    dev = torch.device("cpu")
-    levels = amb._Levels(reach=4.0, device=dev)
-    B, G, E = 3, 4, levels.E
-    t_tab = amb._Tables(
-        level=torch.zeros((B, G, E), dtype=torch.float32, device=dev),
-        where=torch.zeros((B, G, E), dtype=torch.float32, device=dev),
-        slope=torch.zeros((B, G, E), dtype=torch.float32, device=dev),
-        exponent=torch.zeros((B, G, 1), dtype=torch.float32, device=dev),
-        error=torch.full((B, G, 1), 1.0, dtype=torch.float32, device=dev),
-        together=torch.ones(B, dtype=torch.float32, device=dev),
-        stray=0.3,
-        grows=False,
-    )
-    orig_og = levels.own_growth
-
-    def _singular_own_growth(*args, **kwargs):
-        matrix, vector, squares, weight = orig_og(*args, **kwargs)
-        # Force matrix + eye == 0 (exact singular Newton system)
-        neg_eye = -torch.eye(B, dtype=torch.float64, device=dev) / (amb.PACE_SPREAD ** 2)
-        return neg_eye, vector, squares, weight
-
-    levels.own_growth = _singular_own_growth
-    rates = torch.full((B, G, levels.J), 1e-2, dtype=torch.float32, device=dev)
-    kind = torch.zeros((B, G), dtype=torch.long, device=dev)
-    state = amb._State(
-        silent=torch.full((B, 3), 0.3, dtype=torch.float32, device=dev),
-        own=torch.full((B, 3, levels.pieces.shape[1]), 1.0 / float(levels.pieces.shape[1]), dtype=torch.float32, device=dev),
-        nobody=0.2,
-        load=torch.full((E,), 1.0 / float(E), dtype=torch.float32, device=dev),
-        agree=torch.tensor([0.5], dtype=torch.float32, device=dev),
-        pace=torch.ones(B, dtype=torch.float32, device=dev),
-        spread=torch.full((B,), 0.25, dtype=torch.float32, device=dev),
-        common=torch.tensor(0.25, dtype=torch.float32, device=dev),
-        deviation=torch.zeros((G, E), dtype=torch.float32, device=dev),
-    )
-
-    crashed_linalg = False
-    out = None
-    try:
-        out = levels.fit(rates, t_tab, kind, spectra=None, rounds=1, state=state, learn=False)
-    except torch.linalg.LinAlgError:
-        crashed_linalg = True
-
-    assert not crashed_linalg, "Ambient EM pace update crashed with torch.linalg.LinAlgError on singular Hessian"
-    assert out is not None and bool(torch.isfinite(out["state"].pace).all().item())
 
 def test_directmark_multiblock_cache_and_zero_gene_guard():
     """Multi-block Frullani rate SVD matches single-block output and cleanly handles G=0."""

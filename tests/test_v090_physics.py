@@ -276,7 +276,7 @@ def test_r3_small_lane_emits_explicit_warning():
     with warnings.catch_warnings(record=True) as wrec:
         warnings.simplefilter("always")
         Meniscus(device="cpu", seed=0).fit_transform(X, sample_idx=lane, batch_idx=lane, empty_profile=P.mean(0))
-    assert any("no cell type with 20" in str(w.message) for w in wrec), [str(w.message) for w in wrec]
+    assert any("holds no cell type" in str(w.message) for w in wrec), [str(w.message) for w in wrec]
 
 
 def test_v090_uneven_gene_depth_exponent_zero_soup_null():

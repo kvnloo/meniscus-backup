@@ -150,7 +150,7 @@ def test_c2_denoiser_smooth_in_phi_and_degenerate_genes():
 
 
 def test_summarise_empties_detects_bursty_empty_droplets():
-    """Verify summarise_empties separates burst-lysate droplets from homogeneous empties."""
+    """Counts and their squares tell a gene that a few droplets hold in bulk from one that all empty droplets show alike."""
     from meniscus.model import _summarise_empty_droplets
 
     G = 60
@@ -162,15 +162,14 @@ def test_summarise_empties_detects_bursty_empty_droplets():
     X_hom = sp.csr_matrix(np.tile((np.arange(1, G + 1, dtype=np.float32) % 3) + 1.0, (100, 1)))
     ad_hom = ad.AnnData(X=X_hom); ad_hom.var_names = var_names
     s_hom = _summarise_empty_droplets(ad_cell, ad_hom, cell_totals, torch.device("cpu"))
-    assert s_hom.shape == (2, 3, G)
-    # Homogeneous empties: Reading 1 (true empties) and Reading 2 (everything) agree closely
-    np.testing.assert_allclose(s_hom[0, 0], s_hom[1, 0], rtol=0.05, atol=1.0)
+    assert s_hom.shape == (2, G)
+    np.testing.assert_allclose(s_hom[0], np.asarray(X_hom.sum(axis=0)).ravel(), rtol=1e-6)
+    np.testing.assert_allclose(s_hom[1], np.asarray(X_hom.multiply(X_hom).sum(axis=0)).ravel(), rtol=1e-6)
 
     X_burst = X_hom.tolil(); X_burst[:2, 0] = 150.0
     ad_burst = ad.AnnData(X=X_burst.tocsr()); ad_burst.var_names = var_names
     s_burst = _summarise_empty_droplets(ad_cell, ad_burst, cell_totals, torch.device("cpu"))
-    # Bursty gene 0 is strongly down-weighted in Reading 1 (true empties) vs Reading 2 (everything)
-    assert float(s_burst[0, 0, 0]) < 0.7 * float(s_burst[1, 0, 0]) and float(s_burst[1, 1, 0] / s_burst[1, 0, 0]) > 20.0
+    assert float(s_burst[1, 0] / s_burst[0, 0]) > 20.0 > 3.0 >= float((s_burst[1, 1:] / s_burst[0, 1:]).max())          # molecules that came together, per droplet
 
 @pytest.mark.parametrize("emb_mode", ["asinh_pearson", "rate_log1p"])
 def test_unsorted_coo_projection_exact_parity(emb_mode):
@@ -380,4 +379,4 @@ def test_fit_transform_wires_empty_sd_frac_and_keeps_z_snr_for_doublets(monkeypa
     m.fit_transform(ad_c, empty_adata=ad_e, copy=True)
     assert seen.get("dbl_emb_mode") == "asinh_pearson"
     assert m.spec_state_.get("emb_mode") == "rate_log1p"
-    assert seen.get("empties") is not None and seen["empties"].shape[-3:-1] == (2, 3)
+    assert seen.get("empties") is not None and seen["empties"].shape[-2] == 2

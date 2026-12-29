@@ -23,7 +23,7 @@ from ._spectral import (
     project_anscombe_nb_frozen,
     estimate_conditional_eb_dispersion_streamed,
 )
-from ._ambient import decontaminate_ambient_spike_slab_streamed, empties_from_profile, summarise_empties
+from ._ambient import decontaminate_ambient_spike_slab_streamed, empties_from_profile, sorted_droplets, summarise_empties
 from ._doublet import score_doublets_nb_pu, gpu_batched_knn, build_ivf_index
 from ._occupancy import estimate_sample_occupancy_blocks
 from ._alignment import fast_kmeans_anchors, batch_unique_safe_align, project_align_known_batches
@@ -372,7 +372,7 @@ def _extract_aligned_empty_profile(
 
 
 def _summarise_empty_droplets(adata: Any, empty_adata: Any, cell_totals: np.ndarray, device: torch.device) -> np.ndarray:
-    """[2, 3, genes] summary of the empty droplets (see ``summarise_empties``), genes in the order of ``adata.var_names``.
+    """[2, genes] summary of the empty droplets (see ``summarise_empties``), genes in the order of ``adata.var_names``.
 
     Barcodes as deep as the cells (their 5th percentile) are left out: a cell may be in them.
     """
@@ -419,7 +419,7 @@ def _summarise_empty_droplets(adata: Any, empty_adata: Any, cell_totals: np.ndar
                 row = torch.as_tensor(sub.row[q].astype(np.int64), device=device) + int(position[a] + (not use[a]))
                 yield row, torch.as_tensor(sub.col[q].astype(np.int64), device=device), torch.as_tensor(sub.data[q], device=device)
 
-    summary = summarise_empties(blocks, len(emp_genes), int(use.sum()), device)[:, :, col_order]
+    summary = summarise_empties(blocks, len(emp_genes), device)[:, col_order]
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return summary
@@ -629,8 +629,8 @@ class Meniscus:
             empties = empties_from_profile(ep_arr / total, S)[..., active_genes]
         elif is_ad and empty_adata is not None:
             summary = _summarise_empty_droplets(adata, empty_adata, cell_totals, self.device)
-            summary_act = summary[:, :, active_genes]
-            if float(summary_act[:, 0].sum()) > 0.0:
+            summary_act = summary[:, active_genes]
+            if float(summary_act[0].sum()) > 0.0:
                 empties = np.broadcast_to(summary_act[None], (S, *summary_act.shape))
 
         device = self.device
@@ -803,7 +803,7 @@ class Meniscus:
                 if B > 1
                 else spec_raw["Z"]
             )
-            state_amb = fast_kmeans_anchors(Z_for_amb, M_micro, seed=self.seed)
+            state_amb = sorted_droplets(mat, phi_cell, fast_kmeans_anchors(Z_for_amb, max(M_micro, K_star + 1), seed=self.seed))          # K components tell K + 1 groups apart
             M_amb = int(state_amb.max().item()) + 1
             amb = decontaminate_ambient_spike_slab_streamed(
                 mat, phi_cell, state_amb, singlet_w, sample_starts, L_eff, theta_g, M_amb, S, G_act, G_full, active_idx,

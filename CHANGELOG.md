@@ -1,3 +1,12 @@
+## v0.19.0 (2026-12-28)
+
+### Equal-Terms Depth-Growth Ambient Model, Droplet-Variance Lineage Merging & Bounded GPU/CPU Acceleration
+- **Equal-terms ambient inference (`src/meniscus/_ambient.py`, `src/meniscus/model.py`):** Replaced the legacy ambient search with a depth-growth generative model that compares soup and no-soup explanations on equal terms, adds empirical droplet-variance lineage merging (`ENOUGH = 10` effective droplets), Vuong gene-sampling uncertainty (`_claim`), an empty-`best_genes` fallback on sparse low-count inputs with `empty_profile`, and a molecule-count pairing test (`_molecules`) rejecting non-count inputs (`0/1` binary and `log1p` float32).
+- **Real-tissue & barnyard ambient gains (all 6/6 open cohorts, 99.06%–99.93% retention):** Brain E18 `em` **14.47% -> 33.17%** (**+18.70 pp**, **31.20 -> 27.28 s**), PBMC 5' `dn`/`em` **23.28% -> 28.52%** / **27.68% -> 28.72%**, Heart 10k `dn`/`em` **21.66% -> 24.54%** / **23.52% -> 24.74%**, 20k PBMC `dn`/`em` **31.35% -> 31.59%** / **31.06% -> 31.66%**, `hgmm_1k_v3` `em`/`dn` **76.37% -> 84.67%** / **76.62% -> 80.58%**, `sc3` `em`/`dn` **88.39% -> 91.81%** / **90.47% -> 93.94%**.
+- **Null hardening & permutation stability:** Heavy-noise depth-gradient `fog` false claims drop **14/21 -> 0/21**, genuine 2D-Poisson binary `0/1` and `log1p` format nulls drop **12.49% / 13.27% -> 0.00%**, and Class-2 `pbmc_5p` row/column shuffle drift drops **6.3x / 1.7x** (**0.044269% -> 0.007063%** and **0.001491% -> 0.000880%**).
+- **Bounded memory & exact BLAS acceleration:** Added 8M-nnz row-slabbed deterministic `_added` `sorted_droplets` with CUDA cache release (holding `sc3` and `HMEC-orig` physical NVML at **13.498 / 15.327 GiB** and `119k 8-ch` VRAM at **7.49 GB**), precomputed `P = 25` basis `R_tot` BLAS `speak()`/`silence()`, precomputed `_read_prep` in-place scan buffers, and hoisted loop-invariant growth terms in `_Search._shares.attempt()`.
+- **Verification & honest tradeoffs:** Zero changes to embedding, doublet, flow, occupancy, alignment, or denoising (`0.0000` delta across all 15 doublet cohorts, 6 depth-thinning cohorts, Kang, MCV, 14/14 same-container NVML `sha_Z` & `sha_dbl`, and all 5 null classes); **254 / 254 tests pass** on PyTorch 2.16 and 2.8 (`ast.If` net **-14**, open statistical cliffs `22 -> 3`). Equal-terms search increases 8-thread CPU fit time on `c3d-highmem-16` (`300k_1ch` **838.83 -> 1561.35 s**, `119k_8ch` **1370.01 -> 2564.71 s**).
+
 # Changelog
 
 All notable changes to Meniscus (`meniscus-sc`).

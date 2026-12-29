@@ -2,16 +2,17 @@
 
 A droplet of depth L that holds a cell of type c shows of gene g, on average,
 
-    soup       s_g                 dissolved RNA: the same amount in every droplet, whatever cell it holds
+    soup       s_g * (1 + kappa * (L / L_c - 1))      dissolved RNA: the same in every droplet, whatever cell it holds, but for how
+                                   much the droplet captures; kappa is the share of the spread of L within a type that is capture
     swapped    r * L * b_g         molecules exchanged between droplets while the library is made and read: the same share of
                                    every droplet, with the profile b of all cells together
     own        o_cg * L / L_c      what the type makes, in proportion to depth; zero for genes it does not make
     second     m_i * P_kg          another cell, or a second state, in the same droplet: many genes of one other type at once
 
 Soup and swapped molecules are foreign and are removed; everything else stays.  Three facts tell soup from own RNA:
-no type can lie below the soup; types that do not make a gene all meet exactly at the soup; soup does not grow with depth.
-With empty droplets the soup's profile is theirs, up to the error their counts leave.  Without them its level relative to
-the cells' bulk is learned over all genes, and the claim that there is soup at all has to be proven by its lack of growth.
+no type can lie below the soup; types that do not make a gene all meet exactly at the soup; soup grows less with depth than
+own RNA does: only as far as deeper droplets are those that capture more of everything.  How much soup there is, the cells
+say themselves; empty droplets, if there are any, tell what is in it that no cell of the sample makes.
 
 The droplets' counts are summed by cell type and depth (``_Types``).  An explanation of a sample (``_Search``) holds the
 soup's level of every gene, every type's share of swapped molecules, and how much own RNA types show and how it grows with
@@ -23,10 +24,12 @@ from __future__ import annotations
 
 import math
 import warnings
+from functools import cache
 from typing import Callable, Iterator, NamedTuple
 
 import numpy as np
 import scipy.sparse as sp
+from scipy.special import gammaincinv, ndtri
 import torch
 from torch import Tensor
 
@@ -36,23 +39,29 @@ F64 = torch.float64
 Blocks = Callable[[], Iterator[tuple[Tensor, Tensor, Tensor]]]
 
 # Resolution of the numerical grids: results do not depend on them once they are fine enough.
-STEP = 0.1                      # step of every grid of log rates
+STEP, WIDE = 0.1, 2             # step of every grid of log rates; leaks, which stray far from type to type, are looked at in steps so many times as wide
 CHUNK, GENES = 2_000_000, 4000  # counts, and genes, handled at once
 DEPTH_BINS = 8                  # depth bins per type (equal weight)
-MAIN_TYPES, ENOUGH = 12, 20     # the largest types, of at least 20 droplets, decide about the soup; all types are cleaned
-TOGETHER = 4                    # types whose share of foreign RNA is improved at once
+CHI2_MEDIAN = 2 * float(gammaincinv(DEPTH_BINS / 2 - 1, 0.5))        # of chi squared with DEPTH_BINS - 2 degrees of freedom
+FEW = 10                        # states that no more genes than this tell apart, or the amount of soup, are not asked one by one how genes grow with depth
+MAIN_TYPES, ENOUGH = 12, 10     # types whose RNA lies in at least 10 droplets decide about the soup, and if there are more than 12 those are joined of which least is lost; all types are cleaned
+TOGETHER = 6                    # types whose share of foreign RNA is improved at once
+ABREAST = 4                     # explanations that a graphics card fits at once
 ROUGH_GENES, SEARCH_GENES = 1000, 2000      # genes that decide which explanation is the best, at first and later; it is then fitted to all genes
 
 # Statistical constants.
-SMOOTH, STRANGE = 0.6, 1.2      # own expression has no features sharper than this (log units), relative to that of the other cells, and to the soup where only the soup clearly holds the gene; a sharper pile is foreign RNA
+SMOOTH = 0.6                    # own expression has no features sharper than this (log units), relative to that of the other cells; a sharper pile is foreign RNA
 WITNESS = 1.0                   # a gene can prove a type silent if another type shows it more than e^WITNESS times higher
-PROOF = 3.0                     # log likelihood that a claim needs (one in twenty)
+PROOF = 3.0                     # log likelihood that a claim needs (one in twenty); as much as the empty droplets say for soup
 ODD_FOLD = 10.0                 # a droplet is odd for a gene from this many times the type's typical rate on
 EXACT = 0.03                    # relative accuracy that is claimed for any mean of counts
 SWAP_CENTRE, SWAP_SPREAD = 0.006, 0.4       # share of a droplet's molecules that were swapped in, where it can be measured: 0.3 to 1.3 % (log-normal)
 SWAP_DIFFER = 0.3               # by how much it differs from type to type (log units)
-SWAP_KNOWN, SWAP_VAGUE = 0.2, 0.5           # swapped molecules have the profile of all cells, gene by gene up to this much; from cells that were not given that of the soup, up to this much
-SOUP_SPREAD = 0.2               # the amount of soup differs from droplet to droplet, and from type to type, by this much (relative), as the depth of empty droplets does
+SWAP_KNOWN = 0.2                # swapped molecules have the profile of all cells, gene by gene up to this much
+KAPPA = np.arange(11) / 10      # grid of the share of the depth variance inside a type that is capture efficiency, which multiplies soup and own RNA alike
+SOUP_SPREAD = 0.2               # besides that the amount of soup differs from droplet to droplet, and from type to type, by this much (relative), as the depth of empty droplets does
+REACH = 3.5                     # levels that their law makes e^REACH times rarer than the commonest are not looked at
+LIFT = 0.2                      # all leaks of one sort in a type may be so much more or less than its depth says (log units)
 PRECISE = 0.05                  # foreign RNA follows depth as expected, up to this much in the exponent; own genes differ more, by how much is measured type by type
 PACE_SPREAD = 0.1               # the typical own gene of a type follows depth about like all its own RNA together, up to this much in the exponent
 TAIL = 4.0                      # exponents stray from what is expected as in a t distribution with this many degrees of freedom: some genes stray far
@@ -90,27 +99,6 @@ def _row_totals(rows: Tensor, values: Tensor, size: int, offsets: Tensor | None 
                 total[occupied] = np.add.reduceat(values.numpy(), offsets.numpy()[:-1][occupied], dtype=np.float64)
                 return torch.from_numpy(total)
     return _added((size,), rows.long(), values.double())
-
-
-def _segment_totals(terms: Tensor, offsets: Tensor) -> Tensor:
-    """Sum contiguous runs in the same dyadic integer units as _added.
-
-    A prefix has magnitude at most 2**62 plus half the number of terms
-    from rounding, so the signed integers also cover mixed-sign inputs.
-    The offset list includes the final size and may repeat for empty runs.
-    Only a temporary double array is consumed.
-    """
-    if not terms.numel():
-        return terms.new_zeros((len(offsets) - 1, *terms.shape[1:]), dtype=torch.float64)
-    lo, hi = torch.aminmax(terms)
-    unit = _unit(torch.stack((lo, hi)), len(terms))
-    values = terms.div_(unit).round_().long().movedim(0, -1).contiguous()
-    values.cumsum_(-1)
-    at = values.movedim(-1, 0)[(offsets - 1).clamp_min_(0)]
-    at[offsets == 0] = 0
-    return at.diff(dim=0).double() * unit
-
-
 
 
 # One summation grid for the whole input, local storage for the prefix only.
@@ -152,6 +140,25 @@ def _added(shape: tuple[int, ...], index: Tensor, value: Tensor, dim: int = 0) -
     return torch.zeros(shape, dtype=torch.long, device=value.device).scatter_add_(dim, index.expand_as(value), torch.round(value / unit).long()).double() * unit
 
 
+def _segment_totals(terms: Tensor, offsets: Tensor) -> Tensor:
+    """Sum contiguous runs in the same dyadic integer units as _added.
+
+    A prefix has magnitude at most 2**62 plus half the number of terms
+    from rounding, so the signed integers also cover mixed-sign inputs.
+    The offset list includes the final size and may repeat for empty runs.
+    Only a temporary double array is consumed.
+    """
+    if not terms.numel():
+        return terms.new_zeros((len(offsets) - 1, *terms.shape[1:]), dtype=torch.float64)
+    lo, hi = torch.aminmax(terms)
+    unit = _unit(torch.stack((lo, hi)), len(terms))
+    values = terms.div_(unit).round_().long().movedim(0, -1).contiguous()
+    values.cumsum_(-1)
+    at = values.movedim(-1, 0)[(offsets - 1).clamp_min_(0)]
+    at[offsets == 0] = 0
+    return at.diff(dim=0).double() * unit
+
+
 def _read(table: Tensor, position: Tensor) -> Tensor:
     """Values of table [..., K] at real positions along its last axis (linear in between)."""
     p = position.clamp(0, table.shape[-1] - 1.0001)
@@ -160,9 +167,19 @@ def _read(table: Tensor, position: Tensor) -> Tensor:
     return torch.gather(table, -1, k) * (1 - v) + torch.gather(table, -1, k + 1) * v
 
 
-def _upper(table: Tensor) -> Tensor:
-    """Sum of every entry and all entries to its right."""
-    return torch.flip(torch.cumsum(torch.flip(table, [-1]), -1), [-1])
+def _read_prep(position: Tensor, size: int, dtype: torch.dtype) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Precompute linear interpolation indices and weights for fixed grid positions."""
+    p = position.clamp(0, size - 1.0001)
+    k = p.long()
+    v = (p - k).to(dtype)
+    return k, k + 1, 1 - v, v
+
+
+def _read_prepared(table: Tensor, left: Tensor, right: Tensor, w0: Tensor, w1: Tensor, lo: Tensor, hi: Tensor) -> Tensor:
+    """In-place linear interpolation into reusable scratch buffers."""
+    torch.gather(table, -1, left, out=lo).mul_(w0)
+    torch.gather(table, -1, right, out=hi).mul_(w1)
+    return lo.add_(hi)
 
 
 def _pieces(first: float, count: int, width: float, device: torch.device) -> Tensor:
@@ -173,45 +190,59 @@ def _pieces(first: float, count: int, width: float, device: torch.device) -> Ten
     return torch.as_tensor(k / k.sum(1, keepdims=True), dtype=torch.float32, device=device)
 
 
-def _blur(size: int, kernel: Tensor, replicate: bool = False) -> Tensor:
-    """Matrix B such that x @ B applies a centred symmetric filter to x.
-
-    Columns are the output positions. For constant extension all probability
-    beyond either end belongs to the endpoint, not to a ghost grid point.
-    """
-    half = kernel.numel() // 2
-    pos = torch.arange(size, device=kernel.device)
-    shift = pos[:, None] - pos[None, :]
-    b = torch.where(shift.abs() <= half, kernel[(shift + half).clamp(0, 2 * half)], 0.)
-    if replicate and half > 0:
-        d = torch.arange(-half, half + 1, device=kernel.device)
-        j_plus_d = pos[None, :] + d[:, None]
-        b[0] = b[0] + (kernel[:, None] * (j_plus_d < 0).to(kernel.dtype)).sum(0)
-        b[-1] = b[-1] + (kernel[:, None] * (j_plus_d >= size).to(kernel.dtype)).sum(0)
-    return b
+def _log_likelihood(y: Tensor, step: Tensor, mean: Tensor, size: float | Tensor) -> Tensor:
+    """Log P(y | mean) for a sum of counts whose mean is only claimed up to a relative error of 1 / sqrt(size), relative to the highest value it could have if the mean were claimed as far as EXACT.  Exact enough in single precision.  ``step``: log(mean / y), read where y > 0 only."""
+    size = torch.as_tensor(size, dtype=y.dtype, device=y.device)
+    less, z = torch.minimum(y, size), torch.where(y > size, -step, step)       # the law is written with the smaller of y and size: the share of the larger rounds to one if y is a hundred million
+    below = torch.where(y > 0, less * z - (size + y) * torch.log1p(less / (size + y) * torch.expm1(z)), -size * torch.log1p(mean / size))
+    return below + 0.5 * torch.log((1 + y * EXACT ** 2) / (1 + y / size))          # the peak of such a law is 1 / sqrt(2 pi y (1 + y / size)) high
 
 
 def _likelihood(y: Tensor, step: Tensor, mean: Tensor, size: float | Tensor) -> Tensor:
-    """P(y | mean) for a sum of counts whose mean is only claimed up to a relative error of 1 / sqrt(size), relative to the highest value it could have if the mean were claimed as far as EXACT.  Uses minority-class Bernoulli-KL parameterization (weight <= 0.5) so binary32 never cancels at atlas count scales."""
-    sz = size if torch.is_tensor(size) else y.new_tensor(size)
-    v = torch.minimum(y, sz)
-    step_fin = torch.isfinite(step)
-    step_s = torch.where(step_fin, step, torch.zeros_like(step))
-    z = torch.where(y > sz, -step_s, step_s)
-    q = v / (sz + y).clamp(min=1e-30)
-    term = torch.where(step_fin, v * z - (sz + y) * torch.log1p(q * torch.expm1(z)), torch.full_like(z, -math.inf))
-    below = torch.where(y > 0, term, -sz * torch.log1p(mean / sz))
-    return torch.exp(below) * torch.sqrt((1 + y * EXACT ** 2) / (1 + y / sz))          # the peak of such a law is 1 / sqrt(2 pi y (1 + y / size)) high
+    """The same, not its logarithm."""
+    return torch.exp(_log_likelihood(y, step, mean, size)).nan_to_num(0.0)
 
 
-def _claim(gain: float) -> float:
-    """How far a claim counts, given its log evidence against the alternative: by how much the data raise even odds.  Without evidence nothing is claimed."""
-    return max(math.tanh(gain / 2), 0.0)
+def _claim(gain: float, told: Tensor) -> float:
+    """How far a claim counts, given its log evidence against the alternative: by how much the data raise even odds.  Without evidence nothing is claimed.
+
+    Neither of two explanations is true to the letter, so genes say different things (``told``: how much each of them), and the evidence, their sum,
+    has an error.  It counts as far as it holds in all but one of twenty draws of the genes (Vuong 1989).
+    """
+    doubt = ndtri(1 - math.exp(-PROOF)) * math.sqrt(len(told)) * float(told.double().std(correction=0))
+    return max(math.tanh((gain - doubt) / 2), 0.0)
+
+
+def _molecules(counts: Iterator[tuple[Tensor, Tensor, Tensor]], type_of: Tensor, M: int, G: int) -> float:
+    """Log evidence that the values of droplets are counts of molecules, and not numbers that differ less from droplet to droplet, as zeros and ones, logarithms or means over neighbours do.
+
+    Molecules fall into droplets one by one: of all pairs of molecules of a gene in a type of n droplets at least one in n is in the same droplet.
+    Every gene in every type shows, at even odds, so many pairs or more, or any smaller part of them.
+    """
+    n = torch.bincount(type_of, minlength=M).double().clamp(min=1)[:, None]
+    total, pairs = (torch.zeros(M * G, dtype=F64, device=type_of.device) for _ in range(2))
+    for row, gene, x in counts:
+        i = type_of[row] * G + gene
+        total += _added((M * G,), i, x)
+        pairs += _added((M * G,), i, x * (x - 1) / 2)
+    total, pairs = total.view(M, G), pairs.view(M, G).clamp(min=0)
+    usual = (total * (total - 1) / (2 * n)).clamp(min=1e-12)
+    more = (pairs / usual).clamp(min=1)
+    fewer = torch.lgamma(pairs + 1) + torch.log(torch.special.gammainc(pairs + 1, usual).clamp(min=1e-300)) - (pairs + 1) * torch.log(usual) + more * usual - pairs * torch.log(more)          # any part of them, against all of them or more (Poisson)
+    return -float((torch.logaddexp(torch.zeros_like(fewer), fewer) - math.log(2)).sum())
 
 
 def _bell(x: Tensor, width: float) -> Tensor:
     k = torch.exp(-0.5 * (x / width) ** 2)
     return k / k.sum()
+
+
+def _blur(size: int, law: Tensor, replicate: bool = False) -> Tensor:
+    """Matrix [size, size] that blurs a grid: x @ it is x averaged under a ``law`` over steps, centred on every point; beyond the grid there is nothing, or (``replicate``) the same as at its end."""
+    half = len(law) // 2
+    to = torch.arange(size, device=law.device) + torch.arange(-half, half + 1, device=law.device)[:, None]
+    inside = (to >= 0) & (to < size)
+    return torch.zeros((size, size), dtype=law.dtype, device=law.device).scatter_add_(0, to.clamp(0, size - 1), law[:, None] * (inside | replicate))
 
 
 # --------------------------------------------------------------------------- what the droplets of every type show
@@ -302,74 +333,90 @@ def _count_table(blocks: Blocks, cell: Tensor, genes: int, weight: Tensor):
 class _Types:
     """Counts of one sample by type, depth and gene, and the part of them that the type's typical droplet shows.
 
-    ``n`` droplets and mean ``depth`` per type, ``rel`` depth of every droplet relative to its type, ``Y`` typical counts
-    [types, genes] (``by_bin`` split over depth bins), ``odd`` share of droplets that show the gene on no particular scale.
+    ``n`` droplets and mean ``depth`` per type, ``many`` of them that hold its RNA, ``rel`` depth of every droplet relative to its type, ``Y`` typical counts
+    [types, genes] (``by_bin`` split over depth bins of every state), ``odd`` share of droplets that show the gene on no particular scale, far above the others.
+    How genes grow with depth is asked inside the states (``part``) that make up a type: across them, a gene that shallow states make would seem to fall with depth, as soup does.
     """
 
-    def __init__(self, blocks: Blocks, type_of: Tensor, weight: Tensor, depth: Tensor, n_types: int, theta: Tensor):
-        dev, M, G = depth.device, n_types, len(theta)
+    def __init__(self, blocks: Blocks, type_of: Tensor, part: Tensor, weight: Tensor, depth: Tensor, n_types: int, theta: Tensor):
+        dev, M, P, G = depth.device, n_types, int(part.max()) + 1, len(theta)
         self.device, self.M, self.G, self.type_of, self.theta = dev, M, G, type_of, theta
         self.n = _added((M,), type_of, weight)
         self.depth = _added((M,), type_of, weight * depth) / self.n.clamp(min=1e-12)
         self.rel = depth / self.depth[type_of].clamp(min=1e-12)
-        log_rel = torch.log(self.rel.clamp(min=1e-6))
-        centre = _added((M,), type_of, weight * log_rel) / self.n.clamp(min=1e-12)
-        self.log_depth_var = _added((M,), type_of, weight * (log_rel - centre[type_of]) ** 2) / self.n.clamp(min=1e-12)
-        self.depth_var = _added((M,), type_of, weight * (depth - self.depth[type_of]) ** 2) / self.n.clamp(min=1e-12)
+        self.many = self.n ** 2 / _added((M,), type_of, weight * self.rel ** 2).clamp(min=1e-12)          # droplets in which the RNA of the type effectively lies: fewer than it has if a few deep ones hold most of it
+        size = _added((P,), part, weight).clamp(min=1e-12)
+        self.type_of_part = torch.zeros(P, dtype=torch.long, device=dev).index_put_((part,), type_of)
+        self.usual = (_added((P,), part, weight * depth) / size)[part].clamp(min=1e-12)          # depth of the droplet's state
+        log_rel = torch.log((depth / self.usual).clamp(min=1e-6))
+        centre = _added((P,), part, weight * log_rel) / size
+        self.log_depth_var = _added((M,), type_of, weight * (log_rel - centre[part]) ** 2) / self.n.clamp(min=1e-12)
+        self.rel_var = _added((M,), type_of, weight * (depth / self.usual - 1) ** 2) / self.n.clamp(min=1e-12)
 
         # depth bins of equal weight; droplets of equal depth share a bin, whatever their order
         _, rank = torch.unique(depth, return_inverse=True)
-        group, member = torch.unique(type_of * (int(rank.max()) + 1) + rank, return_inverse=True)
+        group, member = torch.unique(part * (int(rank.max()) + 1) + rank, return_inverse=True)
         share = _added((len(group),), member, weight)
         owner = group // (int(rank.max()) + 1)
         unit = _unit(share, len(share))
         ends = torch.cumsum(torch.round(share / unit).long(), 0)               # integers: exact
         first = torch.nn.functional.pad(ends, (1, 0))[torch.searchsorted(owner, owner)]
         before = (ends - first).double() * unit - share
-        bin_of = ((before + share / 2) / self.n[owner].clamp(min=1e-12) * DEPTH_BINS).long().clamp(0, DEPTH_BINS - 1)
-        cell = type_of * DEPTH_BINS + bin_of[member]
+        bin_of = ((before + share / 2) / size[owner] * DEPTH_BINS).long().clamp(0, DEPTH_BINS - 1)
+        cell = part * DEPTH_BINS + bin_of[member]
         self._droplets = depth, weight, cell
-        self.n_bin = _added((M * DEPTH_BINS,), cell, weight)
-        self.rel_bin = _added((M * DEPTH_BINS,), cell, weight * self.rel) / self.n_bin.clamp(min=1e-12)
+        self._bins = torch.stack([_added((P * DEPTH_BINS,), cell, v).view(P, DEPTH_BINS) for v in (weight, weight * depth)])          # droplets, and their molecules
         powers = torch.as_tensor(EXPONENTS, dtype=F64, device=dev)
-        grown = torch.zeros((M * DEPTH_BINS, len(powers)), dtype=F64, device=dev)
+        grown = torch.zeros((P * DEPTH_BINS, len(powers)), dtype=F64, device=dev)
         for a in range(0, len(depth), CHUNK // 50):
             q = slice(a, a + CHUNK // 50)
             grown += _added(grown.shape, cell[q], weight[q, None] * torch.exp(log_rel[q, None] * powers))
-        grown = grown.reshape(M, DEPTH_BINS, -1).clamp(min=1e-12)
-        self._log_share = torch.log(grown / grown.sum(1, keepdim=True))        # of a gene's counts in every bin, by exponent
+        grown = grown.reshape(P, DEPTH_BINS, -1).clamp(min=1e-12)
+        self._log_share = torch.log(grown / grown.sum(1, keepdim=True))        # of a gene's counts in a state in every bin, by exponent
 
         self._histogram(blocks, cell, weight)
-        self._typical()
+        self.odd, far = self._odd(self.type_of_part, M)
+        by_part = lambda v, bins=1: _added((P * bins * G,), torch.div(self._cell * bins, DEPTH_BINS, rounding_mode="floor") * G + self._gene, self._w * v)
+        usual = (1 - by_part(far).view(P, G) / size[:, None]).clamp(min=1e-6)          # share of a state that is not odd in its type: a state of misfiled or second cells is left out as a whole, not only its deepest droplets
+        self.by_bin = by_part(self._x * (1 - self._odd(torch.arange(P, device=dev), P)[1]), DEPTH_BINS).view(P, DEPTH_BINS, G) * usual[:, None]
+        self.rate = _added((M, G), self.type_of_part, self.by_bin.sum(1)) / _added((M, G), self.type_of_part, size[:, None] * usual).clamp(min=1e-12)
+        self.Y = self.rate * self.n[:, None]
+        del self._w, self._x, self._cell, self._gene, self._bins
 
     def _histogram(self, blocks: Blocks, cell: Tensor, weight: Tensor) -> None:
         """Weight and mean of the counts of every size (exact up to 64, then in steps of 4 %) by bin and gene."""
         direct = _count_table(blocks, cell, self.G, weight) if self.device.type == "cpu" else None
-        if direct is not None:
-            keys, parts = direct
-        else:
-            keys, parts = torch.zeros(0, dtype=torch.long, device=self.device), torch.zeros((0, 2), dtype=F64, device=self.device)
-            for row, gene, x in blocks():
-                k = _count_bin(x)
-                w = weight[row]
-                k = torch.cat([keys, (cell[row] * self.G + gene) * 512 + k])
-                v = torch.cat([parts, torch.stack([w, w * x.double()], 1)])
-                keys, to = torch.unique(k, return_inverse=True)
-                parts = _added((len(keys), 2), to, v)
+        keys, parts = [], []
+
+        def merged(keys: list[Tensor], parts: list[Tensor]) -> tuple[list[Tensor], list[Tensor]]:
+            found, to = torch.unique(torch.cat(keys), return_inverse=True)
+            return [found], [_added((len(found), 2), to, torch.cat(parts))]
+
+        for row, gene, x in blocks() if direct is None else ():
+            w = weight[row]
+            (k,), (v,) = merged([(cell[row] * self.G + gene) * 512 + _count_bin(x)], [torch.stack([w, w * x.double()], 1)])
+            keys.append(k)
+            parts.append(v)
+            if sum(map(len, keys[1:])) > len(keys[0]):                         # as much is waiting as was put together before: so every count is sorted a few times only
+                keys, parts = merged(keys, parts)
+        (keys,), (parts,) = ([direct[0]], [direct[1]]) if direct else merged(keys, parts) if len(keys) > 1 else (keys, parts)
         self._w, self._x = parts[:, 0], parts[:, 1] / parts[:, 0].clamp(min=1e-300)
         self._cell = keys // 512 // self.G
         self._gene = keys // 512 % self.G
-        self._pair = self._cell // DEPTH_BINS * self.G + self._gene
 
-    def _typical(self, rounds: int = 12) -> None:
-        """Rates without the droplets that show a gene far above their type: from ODD_FOLD times the typical rate (and two molecules) on, on no particular scale, h(x) = x0 / x^2."""
-        x, w, pair, size = self._x, self._w, self._pair, self.M * self.G
-        n = self.n[:, None].clamp(min=1e-12)
-        th = self.theta[self._gene]
-        rel = self.rel_bin[self._cell].clamp(min=1.0)                          # soup does not shrink with depth
+    def _odd(self, group: Tensor, count: int, rounds: int = 12) -> tuple[Tensor, Tensor]:
+        """Droplets that show a gene far above their group (``group`` of every part): from ODD_FOLD times the typical rate (and two molecules) on, on no particular scale, h(x) = x0 / x^2.  Their share [groups, genes], and the chance that a count of the histogram is one of them."""
+        size, two = count * self.G, self._x > 1.5
+        part, gene = self._cell // DEPTH_BINS, self._gene
+        pair = group[part] * self.G + gene
+        n, depth = (_added((count,), group, v) for v in (self._bins[0].sum(1), self._bins[1].sum(1)))
+        n = n[:, None].clamp(min=1e-12)
+        rel = (self._bins[1] / self._bins[0].clamp(min=1e-12)).view(-1)[self._cell] / (depth[:, None] / n)[group[part], 0].clamp(min=1e-12)
+        ones = _added((size,), pair[~two], (self._w * self._x)[~two])          # single molecules are never odd
+        x, w, pair, th, rel = self._x[two], self._w[two], pair[two], self.theta[gene[two]], rel[two].clamp(min=1.0)          # soup does not shrink with depth
         const = torch.lgamma(x + th) - torch.lgamma(th) - torch.lgamma(x + 1)
-        rate = _added((size,), pair, w * x).reshape(self.M, self.G) / n
-        odd = torch.full((self.M, self.G), 0.01, dtype=F64, device=self.device)
+        rate = (ones + _added((size,), pair, w * x)).reshape(count, self.G) / n
+        odd = torch.full((count, self.G), 0.01, dtype=F64, device=self.device)
         for _ in range(rounds):
             m = (rate.reshape(-1)[pair] * rel).clamp(min=1e-12)
             usual = torch.exp(const + x * torch.log(m / (th + m)) - th * torch.log1p(m / th))
@@ -377,33 +424,52 @@ class _Types:
             h = torch.where(x > start, start / x ** 2, torch.zeros_like(x))
             e = odd.reshape(-1)[pair]
             p = e * h / (e * h + (1 - e) * usual + 1e-300)
-            odd = ((_added((size,), pair, w * p).reshape(self.M, self.G) + 1e-3) / (n + 1)).clamp(max=0.5)
-            rate = _added((size,), pair, w * x * (1 - p)).reshape(self.M, self.G) / n
-        self.odd = odd
-        self.by_bin = _added((self.M * DEPTH_BINS * self.G,), self._cell * self.G + self._gene, w * x * (1 - p))
-        self.by_bin = self.by_bin.reshape(self.M, DEPTH_BINS, self.G)
-        self.Y = self.by_bin.sum(1)
-        self.rate = self.Y / n
-        del self._w, self._x, self._cell, self._gene, self._pair
+            odd = ((_added((size,), pair, w * p).reshape(count, self.G) + 1e-3) / (n + 1)).clamp(max=0.5)
+            rate = (ones + _added((size,), pair, w * x * (1 - p))).reshape(count, self.G) / n
+        return odd, torch.zeros_like(self._x).masked_scatter_(two, p)
 
     def measured(self, which: list[int]) -> tuple[Tensor, Tensor]:
-        """Exponents [types, genes] with which the genes' counts follow depth in these types, and the variances of their errors: mean and variance of what the counts by depth bin say, any exponent on the grid being as likely as any other."""
+        """Exponents [types, genes] with which the genes' counts follow depth in these types, and the variances of their errors: mean and variance of what the counts by depth bin say, without what the bounds of the grid add to it (nothing is known of a gene whose counts leave all of the grid open).
+
+        They say as much less as the typical gene strays more from its best exponent than counting allows (chi squared, as if a
+        hundred genes had said that it does not): so nothing depends on how well the counts were turned into molecules.
+        """
         e, found = torch.as_tensor(EXPONENTS, dtype=F64, device=self.device), []
+        middle, open_ = e.mean(), e.var(correction=0)
         for c in which:
-            p = torch.softmax(self.by_bin[c].T @ self._log_share[c] / (1 + self.rate[c] / self.theta)[:, None], 1)
+            part, more = torch.nonzero(self.type_of_part == c)[:, 0], (1 + self.rate[c] / self.theta)[:, None]
+            counts, shares = self.by_bin[part], self._log_share[part]          # [states, bins, genes], [states, bins, exponents]
+            says = torch.tensordot(counts, shares, ([0, 1], [0, 1])) / more
+            mean = (counts.sum(1, keepdim=True) * torch.exp(shares[..., says.argmax(1)])).sum(0).T
+            strays = ((counts.sum(0).T - mean) ** 2 / (mean * more).clamp(min=1e-9)).sum(1)[self.Y[c] >= 2 * DEPTH_BINS]
+            excess = (strays.nanmedian() / CHI2_MEDIAN).nan_to_num(1.0) if len(strays) else 1.0
+            p = torch.softmax(says / ((len(strays) * excess + 100) / (len(strays) + 100)), 1)
             centre = p @ e
-            found.append((centre, p @ e ** 2 - centre ** 2 + FINE ** 2 / 12))
+            var = p @ e ** 2 - centre ** 2 + FINE ** 2 / 12
+            known = (1 / var - 1 / open_).clamp(min=1e-6)
+            found.append((((centre / var - middle / open_) / known).clamp(e[0], e[-1]), 1 / known))
         return torch.stack([v for v, _ in found]), torch.stack([v for _, v in found])
 
     def flattened(self) -> Tensor:
         """Exponent [types, genes] of a gene's own RNA relative to that of the type's typical gene: the counting noise of the depth itself flattens every gene."""
         p = self.Y / self.Y.sum(1, keepdim=True).clamp(min=1e-12)
         noise = (p ** 2 / self.theta).sum(1, keepdim=True)
-        var = self.log_depth_var[:, None].clamp(min=1e-9)
-        return torch.where(var > 4 * noise, 1 - (noise - p / self.theta) / var, torch.ones_like(p))
+        var = torch.maximum(self.log_depth_var, 1 / self.depth.clamp(min=1.0))[:, None]
+        return 1 - (noise - p / self.theta) / torch.maximum(var, noise + 1 / self.depth.clamp(min=1.0)[:, None])          # the depth varies at least as much as counting and these genes make it
 
-    def mixing(self, load: float) -> tuple[Tensor, Tensor, Tensor]:
-        """How genes follow depth if droplets hold ``load`` soup molecules.
+    def expected(self, load: float, kappa: float) -> Tensor:
+        """Amount of soup in every droplet, relative to the average one, given its depth: a droplet that captures more shows more of everything."""
+        depth, spread = self._droplets[0], self.rel_var
+        rank = torch.argsort(spread)
+        usual = spread[rank][int(torch.searchsorted(torch.cumsum(self.n[rank], 0), self.n.sum() / 2))]
+        kappa = (kappa * usual / spread.clamp(min=1e-12)).clamp(max=1)          # droplets differ alike in what they capture, whatever cell they hold: a smaller part of the depth's variance in a type whose cells differ much in size
+        kappa, spread = kappa[self.type_of], spread[self.type_of].clamp(min=1e-12)
+        noise = torch.minimum((load * SOUP_SPREAD ** 2 + 1) / (spread * self.usual), torch.sqrt((SOUP_SPREAD ** 2 + 1 / max(load, 1.0)) / spread))
+        amount = (1 + (kappa + (1 - kappa) * noise) * (depth / self.usual - 1)).clamp(min=0.1)
+        return torch.minimum(amount, 0.9 * depth / max(load, 1e-9))
+
+    def mixing(self, load: float, kappa: float) -> tuple[Tensor, Tensor, Tensor]:
+        """How genes follow depth if droplets hold ``load`` soup molecules, and ``kappa`` of the depth's variance is capture efficiency.
 
         Returns the exponent [types, SHARES_OF_SOUP] of a gene of which this share is soup and the rest own RNA, relative to
         that of own RNA; the exponent [types] of all own RNA together; and the exponent [types, SHARES_OF_SOUP] of a gene of
@@ -413,15 +479,13 @@ class _Types:
         by depth bin would be taken for.
         """
         depth, weight, cell = self._droplets
-        slope = torch.minimum((load * SOUP_SPREAD ** 2 + 1) / self.depth_var.clamp(min=1e-6),
-                              torch.sqrt((SOUP_SPREAD ** 2 + 1 / max(load, 1.0)) / self.depth_var.clamp(min=1e-6)))
-        amount = (1 + slope[self.type_of] * (depth - self.depth[self.type_of])).clamp(min=0.1)
-        amount = torch.minimum(amount, 0.9 * depth / max(load, 1e-9))
+        amount = self.expected(load, kappa)
         f, exponents = torch.as_tensor(SHARES_OF_SOUP, dtype=F64, device=self.device)[None, :, None], []
-        soup, own, swapped = (_added((self.M * DEPTH_BINS,), cell, weight * v).reshape(self.M, DEPTH_BINS) for v in (amount, depth - load * amount, depth))
-        soup, own, swapped = (v / v.sum(1, keepdim=True).clamp(min=1e-300) for v in (soup, own, swapped))
+        soup, own, swapped = (_added((len(self.type_of_part) * DEPTH_BINS,), cell, weight * v).reshape(-1, DEPTH_BINS) for v in (amount, depth - load * amount, depth))
+        soup, own, swapped = (v / _added((self.M,), self.type_of_part, v.sum(1)).clamp(min=1e-300)[self.type_of_part, None] for v in (soup, own, swapped))
         for rest in (own, swapped):
-            ll = torch.bmm(f * soup[:, None] + (1 - f) * rest[:, None], self._log_share)          # [types, shares, exponents]
+            ll = torch.bmm(f * soup[:, None] + (1 - f) * rest[:, None], self._log_share)          # [states, shares, exponents]
+            ll = _added((self.M, *ll.shape[1:]), self.type_of_part, ll)
             k = ll.argmax(2, keepdim=True).clamp(1, ll.shape[2] - 2)
             a, b, c = (torch.gather(ll, 2, k + d)[..., 0] for d in (-1, 0, 1))
             e = EXPONENTS[0] + FINE * (k[..., 0] + (0.5 * (a - c) / (a - 2 * b + c).clamp(max=-1e-300)).clamp(-1, 1))
@@ -431,62 +495,18 @@ class _Types:
 
 
 # --------------------------------------------------------------------------- the empty droplets
-ERROR = np.arange(-60, 21) * STEP           # grid of log(true share of a gene in the soup / its estimate from the empties)
-DIFFER = (0.0, 0.2, 0.7)                    # how far the soup in the cells' droplets may differ from what it is thought to be, gene by gene (log units); how many genes do by how much, is learned
-
-
-def summarise_empties(blocks: Blocks, n_genes: int, n_droplets: int, device: torch.device, rounds: int = 12) -> np.ndarray:
-    """[2 readings, 3, genes]: counts and squared counts of every gene in the empty droplets, and the depth of a true empty one (0 for reading 2, where there is no typical depth).
-
-    Barcodes without a cell are of three kinds: true empty droplets, which all hold about the same number of soup molecules;
-    barcodes that only collect stray reads; and pieces of broken cells.  Reading 1 is the soup of the true empties: barcodes
-    within a factor e of the most common depth (weighted by molecules), without those that show a gene far above their share
-    (the rule used for the cells).  Reading 2 is everything: the soup in the cells' droplets may contain the pieces too.
-    """
-    depth, everything = torch.zeros(n_droplets, dtype=F64, device=device), torch.zeros((2, n_genes), dtype=F64, device=device)
-    for row, gene, x in blocks():
+def summarise_empties(blocks: Blocks, n_genes: int, device: torch.device) -> np.ndarray:
+    """[2, genes]: counts and squared counts of every gene in all barcodes without a cell together: empty droplets, and pieces of broken cells, which the droplets of cells hold, too."""
+    found = torch.zeros((2, n_genes), dtype=F64, device=device)
+    for _, gene, x in blocks():
         x = x.double()
-        depth += _added((n_droplets,), row, x)
-        everything += torch.stack([_added((n_genes,), gene, x), _added((n_genes,), gene, x * x)])
-    log_depth = torch.log(depth.clamp(min=1.0))
-    grid = torch.arange(0.0, float(log_depth.max()) + STEP, STEP, dtype=F64, device=device)
-    mass = _added((len(grid),), torch.round(log_depth / STEP).long(), depth)
-    density = torch.exp(-0.5 * ((grid[:, None] - grid[None]) / (SMOOTH / 2)) ** 2) @ mass
-    typical = grid[density.argmax()]
-    true_empty = (log_depth - typical).abs() <= 1.0
-
-    rows, genes, sizes, single = [], [], [], torch.zeros(n_genes, dtype=F64, device=device)
-    for row, gene, x in blocks():
-        keep = true_empty[row]
-        row, gene, x = row[keep], gene[keep], x[keep].double()
-        many = x > 1.5
-        single += _added((n_genes,), gene[~many], x[~many])
-        rows.append(row[many]), genes.append(gene[many]), sizes.append(x[many])
-    row, gene, x = torch.cat(rows), torch.cat(genes), torch.cat(sizes)
-    p, odd, const, n = torch.zeros_like(x), torch.full((n_genes,), 1e-3, dtype=F64, device=device), torch.lgamma(x + 1), int(true_empty.sum())
-    for _ in range(rounds):
-        total = single + _added((n_genes,), gene, x * (1 - p))
-        usual_depth = (depth - _added((n_droplets,), row, x * p)).clamp(min=1)
-        m = (total[gene] / total.sum() * usual_depth[row]).clamp(min=1e-12)
-        usual = torch.exp(x * torch.log(m) - m - const)
-        start = (ODD_FOLD * m).clamp(min=1.5)
-        h = torch.where(x > start, start / x ** 2, torch.zeros_like(x))
-        e = odd[gene]
-        p = e * h / (e * h + (1 - e) * usual + 1e-300)
-        odd = ((_added((n_genes,), gene, p) + 1e-3) / (n + 1)).clamp(max=0.5)
-    soup = torch.stack([single + _added((n_genes,), gene, x * (1 - p)), single + _added((n_genes,), gene, x * x * (1 - p))])
-    row = torch.ones((1, n_genes), dtype=F64, device=device)
-    return torch.stack([torch.cat([soup, row * torch.exp(typical)]), torch.cat([everything, row * 0])]).cpu().numpy()
+        found += torch.stack([_added((n_genes,), gene, x), _added((n_genes,), gene, x * x)])
+    return found.cpu().numpy()
 
 
-def _soup_profile(n: Tensor, squares: Tensor, bulk: Tensor) -> tuple[Tensor, list[Tensor]]:
-    """The soup's profile from the empties' counts: share of every gene, and laws [genes, ERROR] of its error.
-
-    Molecules spilled together count once.  Shares are posterior means under a free law of log(soup / bulk) over all genes;
-    the law of the error is what a second, equal look at the empties would show, times a possible difference between the
-    soup in cells and in empties: one law for every spread in DIFFER.
-    """
-    dev, G, total = n.device, len(n), n.sum().clamp(min=1e-9)
+def _soup_profile(n: Tensor, squares: Tensor, bulk: Tensor) -> Tensor:
+    """Share of every gene in the soup, from the empties' counts: posterior means under a free law of log(soup / bulk) over all genes.  Molecules spilled together count once."""
+    dev, total = n.device, n.sum().clamp(min=1e-9)
     enough = n >= 10
     base = (squares[enough] / n[enough]).median() if int(enough.sum()) >= 10 else torch.ones((), dtype=F64, device=dev)
     burst = ((squares + base) / (n + 1)).clamp(min=1.0)                         # molecules per droplet that shows the gene
@@ -503,57 +523,8 @@ def _soup_profile(n: Tensor, squares: Tensor, bulk: Tensor) -> tuple[Tensor, lis
         if change < 1e-6:
             break
     r = like * law
-    r = r / r.sum(1, keepdim=True)
-    share = bulk * (r @ torch.exp(grid))
-    centre = torch.log(share.clamp(min=1e-300) * total / burst)
-
-    # law of the outcome of a second look, on a grid of log counts
-    looks = torch.arange(math.log(1e-4), math.log(3e6), STEP, dtype=F64, device=dev)
-    K, m = len(looks), torch.exp(looks)
-    k = torch.arange(0, 1201, dtype=F64, device=dev)
-    few = m <= 250
-    pois = torch.exp(k[None] * looks[few][:, None] - m[few][:, None] - torch.lgamma(k + 1)[None])
-    at = torch.where(k > 0, (torch.log(k.clamp(min=1)) - looks[0]) / STEP, torch.zeros_like(k))
-    lo = at.long().clamp(0, K - 2)
-    second = torch.zeros((K, K), dtype=F64, device=dev)
-    first = (int(few.sum()), K)
-    second[few] = _added(first, lo, pois * (1 - (at - lo)), 1) + _added(first, lo + 1, pois * (at - lo), 1)
-    spread = torch.sqrt(1 / m[~few] + STEP ** 2 / 12)[:, None]
-    second[~few] = torch.exp(-0.5 * ((looks[None] - looks[~few][:, None]) / spread) ** 2)
-    second = second / second.sum(1, keepdim=True)
-
-    eta = torch.as_tensor(ERROR, dtype=F64, device=dev)
-    error = torch.empty((G, len(eta)), dtype=F64, device=dev)
-    for a in range(0, G, 4096):
-        q = slice(a, min(G, a + 4096))
-        at = ((log_mean[q] - looks[0]) / STEP).clamp(0, K - 1.000001)
-        lo = at.long()
-        then = (_added((q.stop - a, K), lo, r[q] * (1 - (at - lo)), 1) + _added((q.stop - a, K), lo + 1, r[q] * (at - lo), 1)) @ second
-        at = (eta[None] + centre[q, None] - looks[0]) / STEP
-        e = torch.where((at >= 0) & (at <= K - 1), _read(then, at), torch.zeros_like(at))
-        e[:, 0] += torch.where(torch.arange(K, device=dev)[None] < at[:, :1], then, torch.zeros_like(then)).sum(1)
-        e[:, 0] += (e.sum(1) <= 0)                                             # so rare that no look at the empties would show it
-        error[q] = e / e.sum(1, keepdim=True)
-    return share / share.sum(), _differing(error)
-
-
-def _differing(error: Tensor) -> list[Tensor]:
-    """Laws [genes, ERROR] of the error of a profile, if the soup differs from it by every spread in DIFFER besides."""
-    eta, laws = torch.as_tensor(ERROR, dtype=F64, device=error.device), []
-    for width in DIFFER:
-        k = torch.exp(-0.5 * ((eta[:, None] - eta[None]) / max(width, STEP / 10)) ** 2)
-        k = k / k.sum(1, keepdim=True)
-        k[0] = 0.0
-        k[0, 0] = 1.0
-        laws.append(error @ k)
-    return laws
-
-
-def _placed(law: Tensor, shift: Tensor, first: float, size: int) -> Tensor:
-    """The laws [genes, ERROR] of e_g as laws of e_g + shift_g, on another grid of ``size`` steps from ``first`` on."""
-    at = (torch.arange(len(ERROR), dtype=F64, device=law.device)[None] + (ERROR[0] - first + shift[:, None]) / STEP).clamp(0, size - 1.0001)
-    lo = at.long()
-    return _added((len(law), size), lo, law * (1 - (at - lo)), 1) + _added((len(law), size), lo + 1, law * (at - lo), 1)
+    share = bulk * ((r / r.sum(1, keepdim=True)) @ torch.exp(grid))
+    return share / share.sum()
 
 
 class _Growth(NamedTuple):
@@ -561,323 +532,228 @@ class _Growth(NamedTuple):
     exponent: Tensor                # [B, G] measured
     error: Tensor                   # [B, G] variance of its error
     flat: Tensor                    # [B, G] what the noise of the depth itself makes of an exponent
-    with_own: Tensor                # [B, shares] exponent of a mixture of soup and own RNA, relative to that of own RNA
-    together: Tensor                # [B] exponent of all own RNA together
-    with_swapped: Tensor            # [B, shares] exponent of a mixture of soup and swapped molecules
+    with_own: Tensor                # [V, B, shares] in explanations side by side, or in one: exponent of a mixture of soup and own RNA, relative to that of own RNA
+    together: Tensor                # [V, B] exponent of all own RNA together
+    with_swapped: Tensor            # [V, B, shares] exponent of a mixture of soup and swapped molecules
+
+
+class _Asked(NamedTuple):
+    """The levels at which genes are looked at [E] in explanations side by side [V], or in one: first those of soup (or if there is none, of leaks of another sort), then nothing at all, then leaks."""
+    soup: Tensor                    # [V, G, E] what of the level is soup, relative to the reference
+    leak: Tensor                    # [V, G or 1, E] what of it is the cells' own, in the average droplet
+    at: Tensor                      # [V, E] where in the law of the levels they are
+    shift: Tensor                   # [G] by how many steps the gene's soup lies above that of the typical gene
+    own: Tensor                     # [V, E] how likely leaks at this level are own RNA, not swapped molecules
+    S: int                          # how many are of the first sort
+    constant: bool                  # whether that is soup
+
+    @property
+    def held(self) -> int:
+        """How many levels are of soup."""
+        return self.S * self.constant
+
+    @property
+    def foreign(self) -> Tensor:
+        """[E] at which levels a gene's RNA may all be that of other cells, so that no type needs to make it: those of soup, and nothing."""
+        i = torch.arange(self.leak.shape[-1], device=self.leak.device)
+        return (i < self.held) | (i == self.S)
+
+    def genes(self, g: slice | Tensor) -> "_Asked":
+        return self._replace(soup=self.soup[..., g, :], shift=self.shift[g], leak=self.leak if self.leak.shape[-2] == 1 else self.leak[..., g, :])
+
+    def nearest(self, chance: Tensor) -> "tuple[_Asked, Tensor]":
+        """Of soup and of leaks the levels next to every gene's likeliest in one explanation, given their ``chance`` [G, E]; and the chance of each of them."""
+        S = self.S
+        soup, leak = (part.argmax(1).clamp(n, part.shape[1] - 1 - n)[:, None] + torch.arange(-n, n + 1, device=chance.device) for part, n in ((chance[:, :S], 12), (chance[:, S + 1:], 24 // WIDE)))
+        i = torch.cat([soup, torch.full_like(soup[:, :1], S), leak + S + 1], 1)
+        chance = torch.gather(chance, 1, i)
+        return _Asked(torch.gather(self.soup, 1, i), torch.gather(self.leak.expand(len(i), -1), 1, i), self.at, self.shift, self.own, soup.shape[1], self.constant), chance / chance.sum(1, keepdim=True).clamp(min=1e-30)
 
 
 class _Tables(NamedTuple):
-    """What a type (or a variant of one) [B] is expected to show at every level [E] of the soup."""
-    level: Tensor                   # [B, G, E] log likelihood if it is silent
-    where: Tensor                   # [B, G, E] where on the grid of rates the silent type lies
-    slope: Tensor                   # [B, G, E] exponent of the gene, relative to that of own RNA, if the type makes it
+    """What a type (or a variant of one) [B] is expected to show at every level [E], in explanations side by side [V], or in one."""
+    level: Tensor                   # [V, B, G, E] log likelihood if it is silent
+    where: Tensor                   # [V, B, G, E] where on the grid of rates the silent type lies
+    slope: Tensor                   # [V, B, G, E] exponent of the gene, relative to that of own RNA, if the type makes it
+    flat: Tensor                    # [B, G, 1] the same if there is no soup
     exponent: Tensor                # [B, G, 1] measured
     error: Tensor                   # [B, G, 1] variance of its error
-    together: Tensor                # [B] exponent of all own RNA together
-    stray: float                    # how far the silent type strays from where it is expected
-    grows: bool                     # the level is no soup but own RNA
+    together: Tensor                # [V, B] exponent of all own RNA together
+    pull: Tensor                    # [V, B, G, E] slope of the log likelihood if it is silent, if all leaks of the type are more
+    bend: Tensor                    # [V, B, G, E] and its bend
+    part: Tensor                    # [V, B, G, E] part of what a silent type shows that is leaks
+    blur: tuple[Tensor, Tensor]     # [V, 1, E, E] what averages over how far silent types stray from the levels of soup, and of leaks
+    asked: _Asked                   # the levels
 
     def genes(self, g: slice) -> "_Tables":
-        return self._replace(**{k: getattr(self, k)[:, g] for k in ("level", "where", "slope", "exponent", "error")})
+        return self._replace(asked=self.asked.genes(g), **{k: getattr(self, k)[..., g, :] for k in ("level", "where", "slope", "flat", "exponent", "error", "pull", "bend", "part")})
 
 
 class _State(NamedTuple):
-    """What is learned while an explanation is fitted."""
-    silent: Tensor                  # [types, kinds] share of the genes of every kind that the type does not make
+    """What is learned while an explanation is fitted; of explanations side by side every part has one dimension more, the first."""
+    silent: Tensor                  # [types, kinds, 2] share of the genes of every kind that the type does not make, of those that its nearest relative makes, and of those that it does not
     own: Tensor                     # [types, kinds, pieces] density of own rates
-    nobody: float                   # share of genes that no type makes, among those that no type can judge alone
-    load: Tensor                    # [E] law of the soup's share of an average droplet
-    agree: Tensor                   # [readings] share of genes that follow every reading of the soup's profile
+    nobody: Tensor                  # [] share of genes that no type makes, among those that no type can judge alone, whose RNA is all from other cells
+    load: Tensor                    # law of the levels on the whole grid: of soup, if there is any, and of leaks
+    seats: Tensor                   # and how many genes would have their soup, if they had any, at every level of the grid: these levels are looked at, too
     pace: Tensor                    # [types] exponent with which the typical own gene follows depth
     spread: Tensor                  # [types] how far own genes stray from it in this type only
     common: Tensor                  # [] and how far in all types alike
-    deviation: Tensor               # [G, E] by how much a gene strays in all types alike, for every level of the soup
+    deviation: Tensor               # [G, levels] by how much a gene strays in all types alike, if it lies at this level (first of soup, then of leaks)
+    drift: Tensor                   # [G] and if all types make it, whatever its level
+    others: Tensor                  # [sorts] share of genes of the other sorts: that all types make alike, or that every type makes at a rate of its own
+    lift: Tensor                    # [2, types] by how much (log) all leaks of the type are more than expected: those that look like soup, and the others
+
+
+class _Alike(NamedTuple):
+    """Genes that all types make alike: every type its typical multiple of the average, more or less."""
+    offset: Tensor                  # [types] steps by which the type lies above the average droplet
+    rest: Tensor                    # [types] and the part of a step that is left over
+    spread: Tensor                  # [ALIKE] how many genes stray how far
+    law: Tensor                     # [E] of the gene's level
+
+
+class _Kin(NamedTuple):
+    """The types as a tree, in which every type is next to its nearest relative."""
+    root: int
+    steps: list[list[tuple[int, int]]]          # one step farther from the root each time: types, each with the relative that is one step nearer
+
+
+def _alikeness(rate: Tensor) -> np.ndarray:
+    """How much types tell about each other [types, types]: squared correlation, over genes, of how near they come to the type that shows most of it.  rate: [types, genes], per molecule of the type."""
+    x = torch.sqrt(rate / rate.amax(0).clamp(min=1e-300))
+    x = x - x.mean(1, keepdim=True)
+    x = x / x.norm(dim=1, keepdim=True).clamp(min=1e-12)
+    return ((x @ x.T) ** 2).cpu().numpy()
+
+
+def _relatives(alike: np.ndarray) -> _Kin:
+    """The tree of types whose pairs tell most about each other (Chow and Liu)."""
+    far, left, steps = {0: 0}, list(range(1, len(alike))), {}
+    while left:
+        inside = list(far)
+        near = alike[np.ix_(left, inside)]
+        i, j = np.unravel_index(near.argmax(), near.shape)
+        b, a = left.pop(i), inside[j]
+        far[b] = far[a] + 1
+        steps.setdefault(far[b], []).append((b, a))
+    return _Kin(0, [steps[n] for n in sorted(steps)])
 
 
 # --------------------------------------------------------------------------- the soup's level of every gene
-ETA = np.arange(-120, 11) * STEP            # grid of log(soup / average count) of a gene; its lower end stands for no soup
-RATIO = np.arange(-120, 91) * STEP          # grid of log(share of a gene in the soup / share in the profile it is measured against)
+ETA = np.arange(-120, 11) * STEP            # grid of log(level / average count) of a gene; its lower end stands for nothing
+OF_LEAKS = (np.arange(len(ETA)) % WIDE == 0) & (np.arange(len(ETA)) > 0)        # at which of them leaks are looked at
 
 
-def _curvature(bend, weight, storage=None):
-    """Compute the same weighted pair products as ``einsum('age,bge,ge->ab')``.
-
-    Without a path optimizer PyTorch multiplies the two bends first and
-    then reduces the columns in (level, gene) order. Keep exactly that batch
-    shape, down to one gene, but put the operands in that memory order once.
-    A view into the fit-local buffer holds the outer products for all types.
-    """
-    if storage is None:
-        return torch.einsum('age,bge,ge->ab', bend, bend, weight)
-    m, g, e = bend.shape
-    x = bend.transpose(1, 2).contiguous()
-    pairs = storage[:m * m * e * g].view(m, m, e, g)
-    torch.mul(x[:, None], x[None], out=pairs)
-    return torch.bmm(pairs.view(1, m * m, e * g), weight.T.contiguous().view(1, e * g, 1)).view(m, m)
+def _bump(count: np.ndarray, eta: np.ndarray, some: np.ndarray | float) -> np.ndarray:
+    """How many genes lie at every level of ETA [V, L], of those that are looked at (``some``), given how many lie at some of these (``eta``) [V, E]: genes of one sort are about alike, times a factor that strays from gene to gene (t law: single genes may stray far)."""
+    centre, width = _middle(count, eta)
+    law = (1 + ((ETA - centre) / width) ** 2 / TAIL) ** (-(TAIL + 1) / 2) * some
+    return law / law.sum(1, keepdims=True) * (count.sum(1, keepdims=True) + 0.5)
 
 
-def _upper_positions(where: Tensor, width: int, dtype: torch.dtype):
-    """Locate both neighbors on a right-to-left cumulative grid.
-
-    Levels of a silent type are shared across genes. Keep that stride zero
-    until the gathers: this saves both integer index arrays over all genes.
-    The interpolation weights still refer to the original (forward) axis.
-    """
-    at = where[:, :1] if where.stride(1) == 0 else where
-    at = at.clamp(0, width - 1.0001)
-    i = at.long()
-    fraction = (at - i).to(dtype)
-    left = width - 1 - i
-    return left.expand_as(where), (left - 1).expand_as(where), 1 - fraction, fraction
-
-
-def _apply_upper(reversed_table: Tensor, positions, kernel: Tensor) -> tuple[Tensor, Tensor]:
-    """Consume a temporary in reverse order; retain the norm and the filtered values."""
-    left, right, a, b = positions
-    up = reversed_table.cumsum_(-1)
-    read = up.gather(-1, left).mul_(a)
-    read.add_(up.gather(-1, right).mul_(b))
-    return read @ kernel, up[..., -1].clone()
-
-
-def _upper_map(levels, rate: Tensor, kind: Tensor, where: Tensor, stray: float, work=None):
-    """Compile one fixed grid for repeated evaluations of the mixture weights.
-
-    Reverse the small density basis once per evaluation, not the expanded
-    gene-by-level table. Multiplication and each cumulative sum are unchanged.
-    """
-    n, g = kind.shape
-    types, _, j = rate.shape
-    positions = _upper_positions(where, j, rate.dtype)
-    index = (kind + len(levels.pieces) * torch.arange(n, device=rate.device)[:, None]).flatten()
-    reverse = rate.flip([-1])
-    kernel = levels._filter(stray, rate.dtype)
-
-    scan = rate.new_empty((n, g, j)) if work is None else work
-    lower = rate.new_empty(where.shape)
-    upper = torch.empty_like(lower)
-    left, right, a, b = positions
-
-    def read(basis: Tensor) -> tuple[Tensor, Tensor]:
-        # Only the current iteration consumes this grid. Both interpolation
-        # buffers retain the original size and contiguous order throughout.
-        torch.index_select(basis.flip([-1]).reshape(-1, j), 0, index, out=scan.view(-1, j))
-        # Every candidate of a type sees the same rates. Broadcast the
-        # original type-by-gene bank, not n copies of it.
-        scan.view(types, -1, g, j).mul_(reverse[:, None]).cumsum_(-1)
-        torch.gather(scan, -1, left, out=lower).mul_(a)
-        torch.gather(scan, -1, right, out=upper).mul_(b)
-        lower.add_(upper)
-        return torch.matmul(lower, kernel, out=upper), scan[..., -1].clone()
-
-    return read
-
-
-def _read_upper(levels, table: Tensor, where: Tensor, stray: float, return_norm: bool = False):
-    positions = _upper_positions(where, table.shape[-1], table.dtype)
-    value, norm = _apply_upper(table.flip([-1]), positions, levels._filter(stray, table.dtype))
-    return (value, norm) if return_norm else value
-
-
-def _growth_terms(table: _Tables, pace: Tensor, spread: Tensor, deviation: Tensor):
-    """Growth penalty, score and curvature shared by all foreign-share updates."""
-    square = spread.float()[:, None, None] ** 2
-    variance = table.error + square
-    left = table.exponent - table.slope * (pace.float()[:, None, None] + deviation)
-    z = left.square().div_(variance)
-    bend = (TAIL + 1) / (TAIL + z)
-    bend.mul_(table.slope).div_(variance)
-    pull = bend * left
-    bend.mul_(table.slope)
-    far = z.div_(TAIL).log1p_().mul_(-(TAIL + 1) / 2).sub_(0.5 * torch.log1p(square / table.error))
-    return far, pull, bend
-
-
-def _variant_block(levels, rate, table, kind, pace, spread, deviation, rest, nobody, common, variants, work=None):
-    """Fix the other types' evidence while updating this block of candidate shares.
-
-    A gene has either its own switch (``tell``), or one switch shared with
-    peers. Its independent low/high odds apply in the first case, the joint
-    low/high odds in the second. Cache all terms independent of the weights.
-    """
-    batch, genes, steps = table.level.shape
-    shape = (len(rest[0]), variants, genes, steps)
-    tell = (kind > 0).view(*shape[:3], 1)
-    far, pull, bend = (v.view(shape) for v in _growth_terms(table, pace, spread, deviation))
-    level = table.level.view(shape)
-    read = _upper_map(levels, rate, kind, table.where, table.stray, work)
-    base, first, second, low_other, high_other, pull_other, bend_other = rest.unsqueeze(2)
-    low_prior, high_prior = math.log(nobody), math.log(1 - nobody)
-    shared_low = low_other + low_prior
-    # Preserve the original vector length even for the term independent
-    # of this variant. Some transcendental kernels use a different scalar tail.
-    shared_odds = ((high_other + high_prior) - shared_low).expand(shape).contiguous()
-    shared = torch.sigmoid(shared_odds)
-    log_shared = torch.nn.functional.softplus(shared_odds)
-    score_other = torch.where(tell, shared * pull_other, 0.)
-    curvature_other = torch.where(tell, shared * bend_other, 0.)
-    score = torch.where(tell, pull, pull_other + pull)
-    curvature = torch.where(tell, bend, bend_other + bend)
-    c2 = common.float() ** 2
-    held = (TAIL + 1) / (TAIL * c2 + deviation ** 2)
-    anchor = held * deviation
-
-    # The likelihood uses one original-size grid for each of low, high,
-    # joint low and odds. Reuse them as score, curvature and move only after
-    # preserving the evidence that can be needed by subsequent types.
-    low = rate.new_empty(shape)
-    lo, odds = shared, shared_odds
-    zero = rate.new_zeros(())
-
-    def apply(silent: Tensor, basis: Tensor, keep: bool):
-        p = silent.gather(1, kind).view(*shape[:3], 1)
-        response, norm = read(basis)
-        torch.add(level, torch.where(tell, torch.log(p), 0.), out=low)
-        high = response.clamp_(min=1e-30).log_().view(shape)
-        high.add_(torch.where(tell, torch.log1p(-p), 0.)).add_(far)
-        torch.add(low_other, low, out=lo).add_(low_prior)
-        torch.add(high_other, high, out=odds).add_(high_prior)
-        torch.where(tell, low, lo, out=lo)
-        torch.where(tell, high, odds, out=odds).sub_(lo)
-        made = torch.sigmoid(odds)
-        soft = torch.nn.functional.softplus(odds)
-        mine = None
-        if keep:
-            mine = rate.new_empty((7, *shape))
-            torch.add(low, soft, out=mine[0])
-            torch.mul(made, pull, out=mine[1])
-            torch.mul(made, bend, out=mine[2])
-            for plane in mine[:3]:
-                torch.where(tell, plane, zero, out=plane)
-            for plane, value in zip(mine[3:], (low, high, pull, bend)):
-                torch.where(tell, zero, value, out=plane)
-            mine = mine.view(7, batch, genes, steps)
-        alone = torch.add(lo, soft, out=odds).add_(base).add_(shared_low).add_(log_shared)
-        seen = torch.where(tell, alone, lo.add_(base).add_(soft))
-        p_all = torch.mul(made, score, out=odds).add_(first).add_(score_other)
-        b_all = torch.mul(made, curvature, out=lo).add_(second).add_(curvature_other)
-        move = torch.add(b_all, held, out=low).reciprocal_().mul_(torch.sub(p_all, anchor, out=high))
-        seen.add_(p_all.sub_(torch.mul(move, 0.5, out=high).mul_(b_all)).mul_(move))
-        seen.sub_(move.add_(deviation).square_().div_(c2 * TAIL).log1p_().mul_((TAIL + 1) / 2))
-        seen.sub_(b_all.mul_(c2).log1p_().mul_(0.5))
-        return mine, made.view(batch, genes, steps), norm, seen.view(batch, genes, steps)
-
-    return apply
-
-
-def _peer_sum(levels, rate, t, kind, state, dev):
-    """Sum the original seven masked contributions one at a time instead of stacking them."""
-    tell = (kind > 0)[..., None]
-    p = state.silent.gather(1, kind)[..., None]
-    tab = levels.density(state.own, kind).mul_(rate)
-    # `count` uses the forward sum here, not the right-to-left cumulative sum
-    # returned by the foreign-share likelihood. They need not round alike.
-    norm = tab.sum(-1)
-    seen = _read_upper(levels, tab, t.where, t.stray)
-    del tab
-    far, pull, bend = _growth_terms(t, state.pace, state.spread, dev)
-    low = t.level + torch.where(tell, torch.log(p), 0.)
-    low.add_(far if t.grows else 0.)
-    high = seen.clamp_(min=1e-30).log_().add_(torch.where(tell, torch.log1p(-p), 0.)).add_(far)
-    del far, seen
-    odds = high - low
-    m = torch.sigmoid(odds)
-    work = torch.empty_like(low)
-    zero = low.new_zeros(())
-
-    def reduce(value, native=True):
-        if native:
-            torch.where(tell, value, zero, out=work)
-        else:
-            torch.where(tell, zero, value, out=work)
-        return work.sum(0)
-
-    native = reduce(torch.nn.functional.softplus(odds).add_(low))
-    silent, shared = reduce(low, False), reduce(high, False)
-    del low, high, odds
-    x = reduce(pull if t.grows else m * pull)
-    y = reduce(bend if t.grows else m * bend)
-    parts = native, x, y, silent, shared, reduce(pull, False), reduce(bend, False)
-    seen, every, move, doubt = levels.together(parts, state.nobody, state.common, dev, t.grows)
-    made = torch.where(tell, m, every)
-    if not t.grows:
-        pull.mul_(made)
-        bend.mul_(made)
-    # Adding the masked +0 restores the sign of zero after a zero posterior.
-    pull.add_(0.)
-    bend.add_(0.)
-    return seen, every, move, doubt, made, pull, bend, norm
+def _middle(count: np.ndarray, eta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Centre and width [V, 1] of the t law that so many genes at every level (``eta``) follow [V, E]."""
+    total, u = lambda v: v.sum(1, keepdims=True), count + 1e-9
+    for _ in range(4):
+        centre = total(u * eta) / total(u)
+        width = np.sqrt((total(u * (eta - centre) ** 2) + 0.25) / (total(count) + 1))
+        u = count * (TAIL + 1) / (TAIL + ((eta - centre) / width) ** 2) + 1e-9
+    return centre, width
 
 
 class _Levels:
-    """The level s_g = reference_g * exp(eta_g) at which the soup shows gene g, from everything all types show; the reference is what the average droplet shows.
+    """The level reference_g * exp(eta_g) at which types that do not make gene g show it, from everything all types show; the reference is what the average droplet shows.
 
-    A type that does not make the gene shows the level, and on top of it the molecules swapped in from other droplets; one
-    that does shows any rate above, on a density without sharp features.  A type can be read as silent on its own only for
-    genes that another type clearly makes (``kind`` 1) or that only the soup holds (2); for other genes (0) either no type
-    makes it or all do.  What is constant in depth is soup, what grows is own RNA or swapped, and a mixture grows with an
+    The level is one of two sorts: soup, the same in every type; or a little RNA of the cells' own, which every type makes in
+    proportion to its depth (``leak``).  On top of it a silent type shows the molecules swapped in from other droplets.  One
+    that makes the gene shows any rate above, on a density without sharp features.  A type can be read as silent on its own
+    only for genes that another type clearly makes (``kind`` 1) or that only the soup holds (2); it makes other genes (0) if any
+    type does.  Which genes a type makes depends on which ones its nearest relative makes (``kin``).  What is constant in depth is soup, what grows is own RNA or swapped, and a mixture grows with an
     exponent in between.  Every gene follows depth in its own way: it deviates from the typical own gene in all types alike,
     and in every type a little more; by how much is learned.  So a gene that grows less than others is no proof of soup, but
     one that grows less where it shows less is.
 
-    eta_g = d + z_g: d is the soup's share of an average droplet; z_g is log(soup / bulk), with a known law for every gene if
-    there are empty droplets.  Then d is one number for all genes, and its law H says how well it is known.  Without them z_g
-    is left to H, the law of eta over all genes, which is as wide as soup and bulk differ.
+    How far levels lie apart, relative to the reference, is learned: the law H of eta over all genes, one bump for soup, and one for leaks besides genes that do not leak.
     """
 
     def __init__(self, reach: float, device: torch.device):
-        self.device, self.first, self.E = device, float(ETA[0]), len(ETA)
-        self.J = self.E + int(round((reach - ETA[-1]) / STEP))
+        self.device, self.first, self.L = device, float(ETA[0]), len(ETA)
+        self.J = self.L + int(round((reach - ETA[-1]) / STEP))
         self.eta = torch.as_tensor(ETA, dtype=torch.float32, device=device)
-        self.x = (self.first + STEP * torch.arange(self.J, dtype=F64, device=device)).float()
-        self.pieces = torch.stack([_pieces(self.first, self.J, width, device) for width in (SMOOTH, SMOOTH, STRANGE)])          # by kind
-        self._kernels = {}
-        self._size, self._zero = 360, int(round(-RATIO[0] / STEP))             # of the convolutions: at least len(ETA) + len(RATIO)
+        self.last = self.first + STEP * (self.J - 1)
+        self.x = (self.last - STEP * torch.arange(self.J, dtype=F64, device=device)).float()          # rates in falling order: sums over all above one are running sums
+        self.pieces = _pieces(self.first, self.J, SMOOTH, device).flip(1).expand(3, -1, -1)    # the same for genes of every kind
+        near = torch.stack([(1 + (self.x / s) ** 2 / TAIL) ** (-(TAIL + 1) / 2) for s in ALIKE])          # and of that of own rates relative to those of the type, for its states
+        self.near = (near / near.sum(1, keepdim=True)).expand(len(self.pieces), -1, -1)
+        self.kin, self.kernels = None, {}                                      # the types as a tree; and how levels stray
 
-    def spectrum(self, ratio: Tensor) -> Tensor:
-        """What ``fit`` needs to know of the law of z_g [G, RATIO]."""
-        return torch.fft.rfft(ratio.float(), self._size)
+    def law(self, *parts: Tensor) -> Tensor:
+        """Law of the levels, from one of the soup's, if there is any, and one of the leak's: as likely one as the other."""
+        *soup, leak = [part / part.sum() + 1 / self.L for part in parts]
+        leak = leak * (torch.arange(self.L, device=self.device) % WIDE == 0)
+        law = torch.cat([part / part.sum() for part in (*soup, leak)])
+        return law / law.sum()
 
-    def _law(self, H: Tensor, share: Tensor, spectra: list[Tensor] | None, G: int) -> Tensor:
-        """Log law [G, E] of eta, given the law H of d and the shares of the readings of the empty droplets."""
-        if spectra is None:
-            return torch.log(H.clamp(min=1e-30))[None].expand(G, -1)
-        h, law = torch.fft.rfft(H, self._size), LAWLESS / self.E
-        for w, spectrum in zip(share, spectra):
-            one = torch.fft.irfft(h * spectrum, self._size)[:, self._zero:self._zero + self.E].clamp(min=0)
-            law = law + (1 - LAWLESS) * w * one / one.sum(1, keepdim=True).clamp(min=1e-30)
-        return torch.log(law)
+    def asked(self, H: Tensor, shift: Tensor, constant: bool, seats: Tensor, loose: Tensor) -> _Asked:
+        """The levels at which explanations side by side are looked at, as many for one as for the other: where their laws ``H`` [V, grid] are more than e^-REACH of their peaks, at least 12 steps either side of those, and above them those next to which half a gene or more would have its soup (``seats`` [V, L]).  The soup's are moved by ``shift`` [G] steps, gene by gene: its profile.  ``loose`` [V]: whether leaks stray far from type to type; else they are not less than what may be swapped, which is the same share everywhere, too."""
+        S, level, spans = H.shape[1] - self.L, torch.exp(self.eta), []
+        near = 5 * torch.nn.functional.avg_pool1d(seats[:, None], 5, 1, 2)[:, 0] >= 0.5
+        for law, at, side, more in [(H[:, :S], np.arange(S), 12, near)][:S] + [(H[:, S:], np.flatnonzero(OF_LEAKS), 24 // WIDE, False)]:
+            at, n = torch.as_tensor(at, device=self.device), len(at)
+            law, step = law[:, at], torch.arange(n, device=self.device)
+            peak, held = law.argmax(1), law >= law.amax(1, keepdim=True) * math.exp(-REACH)
+            first = torch.minimum(torch.where(held, step, n).amin(1), peak - side).clamp(0, n - 2 * side - 1)
+            last = torch.maximum(torch.where(held, step, 0).amax(1), peak + side).clamp(2 * side, n - 1)
+            wanted = (step >= first[:, None]) & (more | (step <= last[:, None]))
+            nearest = n * wanted - (step - peak[:, None]).abs()                # first those that are wanted, then those next to the peak
+            spans.append(at[nearest.topk(int(wanted.sum(1).max())).indices.sort(1).values])
+        leak = torch.cat([0 * spans[-1][:, :1], spans[-1]], 1)
+        soup = spans[0] if S else leak[:, :0]
+        profile = torch.exp(shift.float() * STEP)[:, None]
+        first = torch.cat([level[soup][:, None] * profile, torch.zeros((len(H), len(shift), leak.shape[1]), device=self.device)], 2)
+        leaks = torch.cat([0 * level[soup], level[leak]], 1)[:, None] + (not constant) * first
+        own = torch.special.ndtr((self.eta[leak] - math.log(SWAP_CENTRE)) / SWAP_SPREAD)
+        own = torch.cat([torch.ones_like(level[soup]), torch.where(loose[:, None] | (leak == 0), torch.ones_like(own), own)], 1)
+        return _Asked(constant * first, leaks, torch.cat([soup, leak + S], 1), shift.long(), own, soup.shape[1], constant)
 
-    def _loads(self, like: Tensor, spectra: list[Tensor] | None) -> Tensor:
-        """Likelihood [readings, G, E] of every d, given that of every eta."""
-        if spectra is None:
-            return like[None]
-        if not len(like):
-            return like.new_zeros((len(spectra), 0, self.E))
-        f, out = torch.fft.rfft(like, self._size), []                          # up to rounding errors of 1e-7 of its highest value
-        for spectrum in spectra:
-            fits = torch.fft.irfft(f * torch.conj(spectrum), self._size).clamp(min=0)
-            out.append(torch.cat([fits[:, self._size - self._zero:], fits[:, :self.E - self._zero]], 1))
-        return torch.stack(out)
+    def _law(self, H: Tensor, asked: _Asked, told: Tensor | None = None) -> Tensor:
+        """Log law of the levels [V, G, E], given that on the whole grid [V, grid].  The soup is in every droplet: a gene that leaks shows more than its soup, in the average droplet."""
+        S, law = asked.S, (H.gather(1, asked.at) * asked.own)[:, None].expand(asked.soup.shape)
+        if S and told is not None:                                             # soup may also be from cells that broke and are not among the droplets: genes that no type can judge alone (not ``told``) have it at any level, with half of their chance
+            law = torch.cat([torch.where(told[:, None], law[..., :S], (law[..., :S] + H[:, None, None, :self.L].sum(3) / self.L) / 2), law[..., S:]], 2)
+        S = asked.held
+        if S:
+            soup = H[:, :self.L]
+            below, leak = torch.cumsum(soup, 1) / soup.sum(1, keepdim=True), (asked.at[:, None, S:] - self.L - asked.shift[:, None]).clamp(0, self.L - 1)
+            law = torch.cat([law[..., :S], law[..., S:] * below.gather(1, leak.flatten(1)).view(leak.shape)], 2)
+        return torch.log(law.clamp(min=1e-30))
 
-    def _filter(self, stray: float, dtype: torch.dtype) -> Tensor:
-        key = (stray, dtype)
-        if key not in self._kernels:
-            half = int(3 * stray / STEP)
-            if half < 1:
-                self._kernels[key] = torch.eye(self.E, dtype=dtype, device=self.device)
-            else:
-                kernel = _bell(torch.arange(-half, half + 1, dtype=dtype, device=self.device) * STEP, stray)
-                self._kernels[key] = _blur(self.E, kernel, replicate=True)
-        return self._kernels[key]
+    @staticmethod
+    def _from(table: Tensor, where: Tensor, blur: tuple[Tensor, Tensor], S: int) -> Tensor:
+        """Sum of tables [..., J] over all rates above each of the positions ``where`` [..., E], ``S`` of them of soup, which stray from type to type (``blur``)."""
+        return _Levels._strayed(_read(torch.cumsum(table, -1), where), blur, S)
 
-    def _from(self, table: Tensor, where: Tensor, stray: float, return_norm: bool = False):
-        """Unnormalised upper-tail likelihood on the level grid, averaged over type-level scatter."""
-        if table.device.type == "cpu":
-            return _read_upper(self, table, where, stray, return_norm)
-        up = _upper(table)
-        res = _read(up, where) @ self._filter(stray, table.dtype)
-        return (res, up[..., 0]) if return_norm else res
+    @staticmethod
+    def _strayed(value: Tensor, blur: tuple[Tensor, Tensor], S: int) -> Tensor:
+        """Values at every level [..., E] averaged over how far types stray from it."""
+        soup, nothing, leak = torch.split(value, [S, 1, value.shape[-1] - S - 1], -1)
+        return torch.cat([soup @ blur[0], nothing, leak @ blur[1]], -1)
+
+    @staticmethod
+    def _edge(table: Tensor, t: _Tables) -> Tensor:
+        """Slope of the log likelihood that a type makes a gene [V, B, G, E], from its table of rates [..., J], if all leaks of the type are more: fewer rates are above them."""
+        lost = torch.gather(table, -1, t.where.clamp(0, table.shape[-1] - 1.0001).long() + 1) * t.part / STEP
+        return -_Levels._strayed(lost, t.blur, t.asked.S) / _Levels._from(table, t.where, t.blur, t.asked.S).clamp(min=1e-30)
+
+    def blurs(self, stray: tuple[float, ...], asked: _Asked) -> tuple[Tensor, Tensor]:
+        """What averages over levels of soup, and of leaks, that stray that far from type to type; what lies beyond the grid is as at its end."""
+        sizes = (stray[0], STEP, asked.S), (stray[1], WIDE * STEP, asked.leak.shape[-1] - asked.S - 1)
+        for far, step, E in sizes:
+            if (far, step, E) not in self.kernels:
+                half = int(3 * far / step)
+                self.kernels[far, step, E] = _blur(E, _bell(torch.arange(-half, half + 1, dtype=torch.float32, device=self.device) * step, far), True)
+        return self.kernels[sizes[0]], self.kernels[sizes[1]]
 
     def rates(self, count: Tensor, n: Tensor, reference: Tensor) -> tuple[Tensor, ...]:
         """Likelihood of every rate [B, G, J] given the counts [B, G] of ``n`` droplets [B], and what ``tables`` needs besides."""
@@ -891,133 +767,155 @@ class _Levels:
         """Log likelihood that an exponent measured with this error strays that far from what is expected, if it does by about ``width``; relative to the highest it could be."""
         return -(TAIL + 1) / 2 * torch.log1p(residual ** 2 / ((error + width ** 2) * TAIL)) - 0.5 * torch.log1p(width ** 2 / error)
 
-    def tables(self, rates: tuple, stray: float, growth: _Growth, more: Tensor, vague: Tensor, grows: Tensor | None = None) -> _Tables:
-        """What every type is expected to show.
+    def tables(self, rates: tuple, stray: tuple, blur: tuple[Tensor, Tensor], growth: _Growth, more: tuple[Tensor, Tensor], vague: Tensor, pace: Tensor, spread: Tensor, asked: _Asked, rise: Tensor, amount: Tensor | float = 1.0) -> _Tables:
+        """What every type is expected to show, in explanations side by side [V], or in one.
 
-        ``stray``: how far a gene's level may differ from type to type (relative).
-        ``more`` [B, G]: what a silent type shows on top of the soup, in proportion to depth (relative to the reference); ``vague`` [G]: how well it is known (relative).
-        ``grows`` [B]: the level is no soup but own RNA and grows like it; in this type it is that many times higher than on average.
+        ``stray``: how far a gene's level may differ from type to type (relative), if it is soup and if it is leak (``blur``: see ``blurs``), and the RNA of misfiled cells from what is expected.
+        ``more`` [V, B, G]: what a silent type shows on top of the level, in proportion to depth (relative to the reference): molecules swapped in, and what second and misfiled cells bring.  ``vague`` [G]: how well the former is known (relative).
+        ``pace`` [V, B]: exponent with which the typical own gene follows depth; what grows by capture alone cannot be faster.  ``spread`` [V, B]: how far own genes stray from it, leaks as well.
+        ``asked``: the levels.  ``rise`` [V, 2, B]: how much more leaks of either sort the type shows than the average droplet, and ``amount`` [B, 1, 1] how much more soup.
         """
         _, y, step, mean, seen = rates
-        shape, soup = growth.flat.shape, torch.exp(self.eta)
-        at = lambda table, share: _read(table.float()[:, None].expand(*shape, -1), (-torch.log(share.clamp(min=1e-30)) / STEP).clamp(0, len(SHARES_OF_SOUP) - 1.0001).expand(*shape, -1))
-        exponent, error, flat = (v.float()[..., None] for v in (growth.exponent, growth.error, growth.flat))
-        if grows is None:
-            shown = soup + more.float()[..., None]
-            swapped = 1 - soup / shown
-            width = torch.hypot(torch.full_like(growth.together, PRECISE), growth.with_swapped[:, 0].clamp(0, 2) / 2).float()[:, None, None]          # where the soup itself grows with depth, by how much is known to within half of it
-            silent = self.strays(exponent - at(growth.with_swapped, 1 - swapped) * flat, error, width)
-            slope = at(growth.with_own, soup / torch.maximum(seen, shown)) * flat
-        else:
-            shown, swapped, silent, slope = grows.float()[:, None, None] * soup, 0.0, 0.0, flat.expand(*shape, self.E)
-        level = _likelihood(y, step + torch.log(shown), mean * shown, 1 / (EXACT ** 2 + stray ** 2 + (swapped * vague[..., None]) ** 2))
-        return _Tables(torch.log(level + 1e-12) + silent, ((torch.log(shown) - self.first) / STEP).expand(*shape, -1), slope, exponent, error, growth.together, stray, grows is not None)
+        shape = (*growth.together.shape, y.shape[1])
+        at = lambda table, share: _read(table.float()[..., None, :].expand(*shape, -1), (-torch.log(share.clamp(min=1e-30)) / STEP).clamp(0, len(SHARES_OF_SOUP) - 1.0001).expand(*shape, -1))
+        exponent, error, flat, swapped, brought = (v.float()[..., None] for v in (growth.exponent, growth.error, growth.flat, *more))
+        soup, leak = amount * asked.soup[..., None, :, :], self.risen(rise, asked) * asked.leak[..., None, :, :]
+        shown = soup + leak + swapped + brought
+        share, odd = soup / shown, brought / shown
+        width = torch.sqrt(PRECISE ** 2 + (share * growth.with_swapped[..., 0].clamp(0, 2).float()[..., None, None] / 2) ** 2 + (leak / shown * spread.float()[..., None, None]) ** 2 + (stray[2] * odd) ** 2)          # where the soup itself grows with depth, by how much is known to within half of it
+        silent = self.strays(exponent - pace.float()[..., None, None] * at(growth.with_swapped, share) * flat, error, width)
+        slope = at(growth.with_own, soup / torch.maximum(seen, shown)) * flat
+        far = torch.where(torch.arange(shown.shape[-1], device=self.device) > asked.S, stray[1], stray[0])
+        size, mean, leak = 1 / (EXACT ** 2 + far ** 2 + (swapped / shown * vague[..., None]) ** 2 + (stray[2] * odd) ** 2), mean * shown, leak / shown
+        level, told = _log_likelihood(y, step + torch.log(shown), mean, size), leak / (1 + mean / size)
+        return _Tables(level + silent, ((self.last - torch.log(shown)) / STEP).expand(*shape, -1), slope, flat, exponent, error, growth.together, told * (y - mean), told * leak * mean, leak, blur, asked)
 
-    def density(self, own: Tensor, kind: Tensor) -> Tensor:
-        """Density of own rates [B, G, J], from the weights of its pieces."""
-        return torch.einsum("bkp,kpj->bkj", own, self.pieces)[torch.arange(len(kind), device=self.device)[:, None], kind]
-
-    def seen(self, rate: Tensor, t: _Tables, kind: Tensor, silent: Tensor, own: Tensor, pace: Tensor, spread: Tensor, deviation: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        """What every type (or variant) says about every level [B, G, E], in parts [7, B, G, E] that add up over types (``together``); the chance that it makes the gene, judged by itself; and the density of own rates."""
-        tell, p, density = (kind > 0)[..., None], torch.gather(silent, 1, kind)[..., None], self.density(own, kind)
-        pace, square = pace.float()[:, None, None], spread.float()[:, None, None] ** 2
-        left = t.exponent - t.slope * (pace + deviation)
-        z = left ** 2 / (t.error + square)
-        far = -(TAIL + 1) / 2 * torch.log1p(z / TAIL) - 0.5 * torch.log1p(square / t.error)
-        bend = (TAIL + 1) / (TAIL + z) * t.slope / (t.error + square)
-        pull, bend = bend * left, bend * t.slope
-        low = t.level + torch.where(tell, torch.log(p), 0.0) + (far if t.grows else 0.0)
-        high = torch.log(self._from(rate * density, t.where, t.stray).clamp(min=1e-30)) + torch.where(tell, torch.log1p(-p), 0.0) + far
-        makes = torch.sigmoid(high - low)
-        weight = 1.0 if t.grows else makes
-        alone = (low + torch.nn.functional.softplus(high - low), weight * pull, weight * bend)
-        return torch.stack([torch.where(tell, v, 0.0) for v in alone] + [torch.where(tell, 0.0, v) for v in (low, high, pull, bend)]), makes, density
-
-    def seen_together_contracted(
-        self,
-        rate: Tensor,
-        t: _Tables,
-        kind: Tensor,
-        silent: Tensor,
-        own: Tensor,
-        pace: Tensor,
-        spread: Tensor,
-        deviation: Tensor,
-        rest: Tensor,
-        nobody: float,
-        common: Tensor,
-        V: int,
-        keep: bool = False,
-    ) -> tuple[Tensor | None, Tensor, Tensor, Tensor]:
-        """Contracted pure-PyTorch peer-sum evaluation for _by_type without replicating [7, T*V, G, E] peer buffers."""
-        assert not t.grows, "seen_together_contracted requires t.grows == False"
-        T = rest.shape[1]
-        tell = (kind > 0)[..., None]
-        p = torch.gather(silent, 1, kind)[..., None]
-        density = self.density(own, kind)
-        pace_f, square = pace.float()[:, None, None], spread.float()[:, None, None] ** 2
-        left = t.exponent - t.slope * (pace_f + deviation)
-        z = left ** 2 / (t.error + square)
-        far = -(TAIL + 1) / 2 * torch.log1p(z / TAIL) - 0.5 * torch.log1p(square / t.error)
-        bend = (TAIL + 1) / (TAIL + z) * t.slope / (t.error + square)
-        pull, bend = bend * left, bend * t.slope
-        low = t.level + torch.where(tell, torch.log(p), 0.0)
-        from_val, norm2d = self._from(rate * density, t.where, t.stray, return_norm=True)
-        high = torch.log(from_val.clamp(min=1e-30)) + torch.where(tell, torch.log1p(-p), 0.0) + far
-        makes = torch.sigmoid(high - low)
-        alone0 = low + torch.nn.functional.softplus(high - low)
-        G_s, E_s = low.shape[1], low.shape[2]
-        tell_v = tell.view(T, V, G_s, 1)
-        r_v = rest.unsqueeze(2)
-        base_tot = r_v[0] + torch.where(tell_v, alone0.view(T, V, G_s, E_s), 0.0)
-        pull_tot = r_v[1] + torch.where(tell_v, (makes * pull).view(T, V, G_s, E_s), 0.0)
-        bend_tot = r_v[2] + torch.where(tell_v, (makes * bend).view(T, V, G_s, E_s), 0.0)
-        low_tot = r_v[3] + torch.where(tell_v, 0.0, low.view(T, V, G_s, E_s)) + math.log(nobody)
-        high_tot = r_v[4] + torch.where(tell_v, 0.0, high.view(T, V, G_s, E_s)) + math.log(1 - nobody)
-        pull_e = r_v[5] + torch.where(tell_v, 0.0, pull.view(T, V, G_s, E_s))
-        bend_e = r_v[6] + torch.where(tell_v, 0.0, bend.view(T, V, G_s, E_s))
-        c2 = common.float() ** 2
-        every = torch.sigmoid(high_tot - low_tot)
-        p_all = pull_tot + every * pull_e
-        b_all = bend_tot + every * bend_e
-        held = (TAIL + 1) / (TAIL * c2 + deviation ** 2)
-        doubt = 1 / (b_all + held)
-        move = doubt * (p_all - held * deviation)
-        seen = (
-            base_tot
-            + low_tot
-            + torch.nn.functional.softplus(high_tot - low_tot)
-            + move * (p_all - 0.5 * move * b_all)
-            - (TAIL + 1) / 2 * torch.log1p((deviation + move) ** 2 / (c2 * TAIL))
-            - 0.5 * torch.log1p(c2 * b_all)
-        ).view(T * V, G_s, E_s)
-        made_prob = torch.where(tell, makes, every.view(T * V, G_s, E_s))
-        mine = (
-            torch.stack([torch.where(tell, v, 0.0) for v in (alone0, makes * pull, makes * bend)] + [torch.where(tell, 0.0, v) for v in (low, high, pull, bend)])
-            if keep
-            else None
-        )
-        return mine, made_prob, norm2d, seen
+    def risen(self, rise: Tensor, asked: _Asked) -> Tensor:
+        """``rise`` of both sorts of leaks [V, 2, B] at every level [V, B, 1, E]."""
+        return rise.float()[..., (torch.arange(asked.leak.shape[-1], device=self.device) >= asked.S).long(), :].mT[..., None, :]
 
     @staticmethod
-    def together(parts: Tensor, nobody: float, common: Tensor, deviation: Tensor, grows: bool) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        """All types together: log likelihood [..., G, E] of every level; the chance that everybody makes the gene; the change of the gene's deviation, and the variance of its error."""
-        base, pull, bend, low, high, pull_, bend_ = parts
-        low, high, c2 = low + math.log(nobody), high + math.log(1 - nobody), common.float() ** 2
-        every = torch.sigmoid(high - low)
-        weight = 1.0 if grows else every
-        pull, bend, held = pull + weight * pull_, bend + weight * bend_, (TAIL + 1) / (TAIL * c2 + deviation ** 2)
-        doubt = 1 / (bend + held)
-        move = doubt * (pull - held * deviation)
-        seen = base + low + torch.nn.functional.softplus(high - low) + move * (pull - 0.5 * move * bend) - (TAIL + 1) / 2 * torch.log1p((deviation + move) ** 2 / (c2 * TAIL)) - 0.5 * torch.log1p(c2 * bend)
-        return seen, every, move, doubt
+    def density(own: Tensor, kind: Tensor, pieces: Tensor) -> Tensor:
+        """Density of own rates [V, B, G, J], from the weights of its pieces."""
+        return torch.einsum("...bkp,kpj->...bkj", own, pieces)[..., torch.arange(len(kind), device=kind.device)[:, None], kind, :]
+
+    def seen(self, rate: Tensor, t: _Tables, slope: Tensor, kind: Tensor, own: Tensor, pace: Tensor, spread: Tensor, deviation: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """What every type (or variant) says about every level [V, B, G, E]: log likelihood if it makes the gene, and if it does not [2, ...]; and what the gene's growth is of the former (``follows``, of as many levels as have a ``slope``), with its slope and bend.  And the density of own rates."""
+        density = self.density(own, kind, self.pieces)
+        far, pull, bend = self.follows(t, slope, pace, spread, deviation)
+        return torch.stack([torch.log(self._from(rate * density, t.where, t.blur, t.asked.S).clamp(min=1e-30)) + far[..., :t.level.shape[-1]], t.level]), far, pull, bend, density
 
     @staticmethod
-    def own_growth(pull: Tensor, bend: Tensor, made: Tensor, post: Tensor, move: Tensor, doubt: Tensor, k: Tensor, storage: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        """What the genes that a type makes say about its pace and spread, the genes' deviations fitted along: matrix [B, B] and vector [B] of the best change of all paces, and sum and weight [B] of the squares, relative to the present spread, that own genes stray by.  ``k``: how much of what is left over is straying, not error."""
-        matrix = torch.diag((bend * post).double().sum((1, 2))) - _curvature(bend, post * doubt, storage).double()
+    def chances(silent: Tensor, kind: Tensor) -> Tensor:
+        """Log chance [2, 2, V, B, G, 1] that a type makes a gene, or (first index 1) does not, if its nearest relative makes it, or (second index 1) does not."""
+        p = silent.gather(2, kind[..., None].expand(len(silent), -1, -1, 2)) * (kind > 0)[..., None] + 1e-26
+        return torch.stack([torch.log1p(-p), torch.log(p)]).movedim(-1, 1)[..., None]
+
+    def heard(self, seen: Tensor, chances: Tensor) -> Tensor:
+        """What every type hears from all others, given what they see [2, V, B, G, E]: log likelihood of all that lies on the side of its nearest relative, if that makes the gene and if it does not; and of all on its other side, if it makes the gene itself and if it does not [4, V, B, G, E]."""
+        chance, below, up = chances.unbind(3), list(seen.unbind(2)), {}
+        side = {self.kin.root: torch.zeros_like(below[0]).index_fill_(0, torch.ones(1, dtype=torch.long, device=self.device), -60.0)}          # beyond the root nothing is known: as if a relative made everything
+        some = lambda parts, which, dim=2: torch.stack([parts[i] for i in which], dim)
+        for pairs in reversed(self.kin.steps):
+            b, _ = zip(*pairs)
+            said = torch.logaddexp(*(some(chance, b, 3) + some(below, b)[:, None]))
+            for i, (one, relative) in enumerate(pairs):
+                up[one] = said[:, :, i]
+                below[relative] = below[relative] + up[one]
+        for pairs in self.kin.steps:
+            b, a = zip(*pairs)
+            said = torch.logaddexp(*(some(chance, a, 3) + some(side, a)).unbind(1)) + some(below, a) - some(up, b)
+            side |= zip(b, said.unbind(2))
+        return torch.cat([some(side, range(len(below))), torch.stack(below, 2) - seen])
+
+    def together(self, seen: Tensor, heard: Tensor, rest: Tensor, chances: Tensor, nobody: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """All types together, from the side of each [V, B, G, E]: log likelihood of every level; chance that the type makes the gene, or not, and its relative too, or not [2, 2, ...]; chance that nobody makes it; and the chance that the type does not, given only what the others say.
+
+        ``rest``: log likelihood of what all others see if nobody makes the gene, which holds for a share ``nobody`` of the genes [V, 1, G, E].
+        """
+        said = chances + heard[:2][None]
+        said.add_(heard[2:][:, None]).add_(torch.log1p(-nobody))
+        none = rest + torch.log(nobody.clamp(min=1e-30))
+        made = torch.logaddexp(said[0, 0], said[0, 1])
+        silent = torch.logaddexp(torch.logaddexp(said[1, 0], said[1, 1]), none)
+        total = torch.logaddexp(made + seen[0], silent + seen[1])
+        pairs = (said + seen[:, None]).sub_(total).exp_()
+        none_p = (none + seen[1]).sub_(total).exp_()
+        return total, pairs, none_p, torch.sigmoid(silent - made)
+
+    @staticmethod
+    def follows(t: _Tables, slope: Tensor, pace: Tensor, spread: Tensor, deviation: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """What the exponents measured in every type say about genes that it makes [V, B, G, E]: log likelihood at this ``deviation`` [V, G, E], its slope, and its bend (for the t law a bound)."""
+        square = spread.float()[..., None, None].square()
+        var = t.error + square
+        left = t.exponent - slope * (pace.float()[..., None, None] + deviation[..., None, :, :])
+        z = left.square().div_(var)
+        bend = (TAIL + 1) / (TAIL + z)
+        bend.mul_(slope).div_(var)
+        pull = bend * left
+        bend.mul_(slope)
+        far = z.div_(TAIL).log1p_().mul_(-(TAIL + 1) / 2).sub_(0.5 * torch.log1p(square / t.error))
+        return far, pull, bend
+
+    @staticmethod
+    def deviates(seen: Tensor, pull: Tensor, bend: Tensor, common: Tensor, deviation: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """A gene's own deviation from how the typical gene grows, in all types alike, moved to where the data want it: log likelihood, the change, and the variance of its error."""
+        c2 = common.float().square()
+        held = (TAIL + 1) / (TAIL * c2 + deviation.square())
+        doubt = (bend + held).reciprocal_()
+        move = (pull - held * deviation).mul_(doubt)
+        ll = seen + move * (pull - 0.5 * move * bend)
+        ll.sub_((deviation + move).square_().div_(c2 * TAIL).log1p_().mul_((TAIL + 1) / 2))
+        ll.sub_(torch.log1p(c2 * bend).mul_(0.5))
+        return ll, move, doubt
+
+    def grows(self, t: _Tables, state: _State) -> Tensor:
+        """Log likelihood of how genes follow depth at every level [V, G, E], if all types make them."""
+        found, deviations = [], state.deviation.gather(2, (t.asked.at + 2 * self.L - state.load.shape[1])[:, None].expand(-1, state.deviation.shape[1], -1))
+        for a in range(0, deviations.shape[1], GENES):
+            part, deviation = t.genes(slice(a, a + GENES)), deviations[:, a:a + GENES]
+            found.append(self.deviates(*(v.sum(1) for v in self.follows(part, part.slope, state.pace, state.spread, deviation)), state.common[:, None, None], deviation)[0])
+        return torch.cat(found, 1)
+
+    def alike(self, rate: Tensor, known: _Alike, wanted: Tensor | None = None, counts: Tensor | None = None, depth: Tensor | None = None) -> tuple[Tensor, _Alike | None]:
+        """Log likelihood of the rates of every gene [G] if all types make it alike, given the likelihood of every rate [B, G, J]; and, for genes that are of this sort with the chance ``wanted``, what is typical of them.
+
+        A gene has a level m; the type shows it at m plus the type's ``offset``, up to a spread that is the gene's own (t law:
+        single types may stray far).  The type's ``depth`` [B] (log, relative to the average) says something about the offset,
+        too: as much as so many genes of the widest spread as effectively make it up, given their ``counts`` [B, G].
+        """
+        reach, found, sums = int(8.0 / STEP), [], None
+        distance = torch.arange(-reach, reach + 1, dtype=torch.float32, device=self.device) * STEP
+        smear = torch.cat([_blur(self.J, (lambda k: k / k.sum())((1 + (distance / s) ** 2 / TAIL) ** (-(TAIL + 1) / 2))) for s in ALIKE], 1)
+        moves, level = torch.arange(-40, 41, device=self.device), torch.arange(self.L, device=self.device)                    # offsets up to four log units either way
+        at = lambda move: (self.J - 1 - level[:, None] - move).clamp(0, self.J - 1)          # where on the grid of rates a level lies, moved
+        for a in range(0, rate.shape[1], GENES):
+            r = rate[:, a:a + GENES]
+            shows = torch.log((r @ smear).clamp(min=1e-30)).reshape(*r.shape[:2], len(ALIKE), self.J)
+            each = sum(show[..., at(move)[:, 0]] for show, move in zip(shows, known.offset))                   # [G, spreads, E]
+            joint = each + torch.log(known.spread.float())[:, None] + torch.log(known.law.float())
+            found.append(torch.logsumexp(joint.double(), (1, 2)))
+            if wanted is not None:
+                q = torch.softmax(joint.reshape(len(joint), -1), 1).reshape(joint.shape) * wanted[a:a + GENES].float()[:, None, None]
+                fits = torch.stack([(q.flatten(0, 1).T @ show.flatten(0, 1)).gather(1, at(moves)).sum(0) for show in shows]).double()          # [types, moves]
+                now = fits, q.sum((0, 2)).double(), q.sum((0, 1)).double()
+                sums = now if sums is None else tuple(x + y for x, y in zip(sums, now))
+        if wanted is None:
+            return torch.cat(found), None
+        fits, spread, law = sums
+        many = counts.sum(1) ** 2 / (counts ** 2).sum(1)
+        fits = fits - many[:, None] * (TAIL + 1) / 2 * torch.log1p(((moves * STEP - depth[:, None]) / ALIKE[-1]) ** 2 / TAIL)
+        law, best = law + 1 / self.L, fits.argmax(1).clamp(1, len(moves) - 2)
+        left, peak, right = (fits.gather(1, best[:, None] + step)[:, 0] for step in (-1, 0, 1))
+        return torch.cat(found), _Alike(moves[best], (0.5 * (left - right) / (left - 2 * peak + right).clamp(max=-1e-9)).clamp(-0.5, 0.5), (spread + 1) / (spread + 1).sum(), law / law.sum())
+
+    @staticmethod
+    def own_growth(pull: Tensor, bend: Tensor, made: Tensor, post: Tensor, move: Tensor, doubt: Tensor, k: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """What the genes that a type makes say about its pace and spread, the genes' deviations fitted along: matrix [V, B, B] and vector [V, B] of the best change of all paces, and sum and weight [V, B] of the squares, relative to the present spread, that own genes stray by.  ``k``: how much of what is left over is straying, not error."""
+        all_ = lambda v: v.sum((2, 3), dtype=F64)
+        shared = (bend * torch.sqrt(post * doubt)).flatten(2)
         squares = k ** 2 * (pull ** 2 / bend.clamp(min=1e-30) - 2 * move * pull + (move ** 2 + doubt) * bend) + k * (1 - k) * made
-        return matrix, ((pull - bend * move) * post).double().sum((1, 2)), (squares * post).double().sum((1, 2)), (k * made * post).double().sum((1, 2))
+        return torch.diag_embed(all_(bend * post)) - (shared @ shared.mT).double(), all_((pull - bend * move) * post), all_(squares * post), all_(k * made * post)
 
     @staticmethod
     def even(squares: Tensor, weight: Tensor) -> Tensor:
@@ -1031,182 +929,190 @@ class _Levels:
         width, genes = EVEN
         return -0.5 * ((pace - together) / PACE_SPREAD) ** 2 - genes * (torch.log(spread / width) + 0.5 * ((width / spread) ** 2 - 1))
 
-    def count(
-        self,
-        rate: Tensor,
-        density: Tensor | None,
-        made: Tensor,
-        kind: Tensor,
-        norm: Tensor | None = None,
-        of: Tensor | None = None,
-        of_sum: Tensor | None = None,
-        work: Tensor | None = None,
-    ) -> Tensor:
-        """Of the genes of every kind [B, kinds, 2 + pieces]: how many there are, how many of them the type makes, and how these speak for the pieces of the density of own rates."""
-        if of is None:
-            of = torch.nn.functional.one_hot(kind, len(self.pieces)).to(rate.dtype)
-        if of_sum is None:
-            of_sum = of.sum(1)[..., None]
-        denom = (norm[..., None] if norm is not None else (rate * density).sum(-1, keepdim=True)).clamp(min=1e-30)
-        if work is None:
-            r = rate * (made[..., None] / denom)
-        else:
-            # The upward scan is dead after computing the likelihood and
-            # its norm. Reuse it for the same full-width mixture update.
-            t, g, j = rate.shape
-            torch.mul(rate[:, None], (made[..., None] / denom).view(t, -1, g, 1), out=work.view(t, -1, g, j))
-            r = work
-        speak = torch.einsum("bkj,kpj->bkp", torch.einsum("bgk,bgj->bkj", of, r), self.pieces)
-        return torch.cat([of_sum, (of * made[..., None]).sum(1)[..., None], speak], 2)
+    def of_kind(self, kind: Tensor, weight: Tensor) -> Tensor:
+        """Which genes are of which kind [B, G, kinds], each counted with its ``weight``."""
+        return torch.nn.functional.one_hot(kind, len(self.pieces)).to(weight.dtype) * weight[..., None]
 
     @staticmethod
-    def update(own: Tensor, count: Tensor) -> tuple[Tensor, Tensor]:
-        """Share of silent genes of every kind, and density of own rates."""
-        genes, made, times = count[..., 0], count[..., 1], count[..., 2:]
+    def speak(rate: Tensor, density: Tensor, of: Tensor, pieces: Tensor) -> Tensor:
+        """How the genes of every kind (``of_kind``) that a type makes speak for the pieces of the density of own rates [V, B, kinds, pieces]."""
+        return torch.einsum("...bkj,kpj->...bkp", torch.einsum("...bgk,...bgj->...bkj", of, rate / (rate * density).sum(-1, keepdim=True).clamp(min=1e-30)), pieces)
+
+    @staticmethod
+    def silence(pairs: Tensor, of: Tensor) -> Tensor:
+        """Share of silent genes [V, B, kinds, 2], from the chance that a type makes a gene, or not, and its relative too, or not [2, 2, V, B, G]."""
+        # Pure BLAS sgemm: [V, B, 2, G] @ [1, B, G, K] -> [V, B, 2, K] -> transpose(-1, -2) = [V, B, K, 2]
+        p1 = pairs[1].permute(1, 2, 0, 3)
+        p_all = pairs.sum(0).permute(1, 2, 0, 3)
+        silent = torch.matmul(p1, of[None]).transpose(-1, -2)
+        all_ = torch.matmul(p_all, of[None]).transpose(-1, -2)
+        return ((silent + 0.5) / (all_ + 1)).clamp(1e-4, 0.9999)
+
+    @staticmethod
+    def update(own: Tensor, times: Tensor) -> Tensor:
+        """Density of own rates, from how genes speak for its pieces."""
         n = (own * times).sum(-1, keepdim=True).clamp(min=1e-30)
         g = n * own * (times / n) ** 1.5 + 1e-3                                # one and a half times the usual step: the same end in half the rounds
-        return ((genes - made + 0.5) / (genes + 1)).clamp(1e-4, 0.9999), g / g.sum(-1, keepdim=True)
+        return g / g.sum(-1, keepdim=True)
 
-    def begin(self, load: Tensor, readings: int, t: _Tables) -> _State:
-        """A state that prefers nothing, but for this law of the load."""
-        M, G = t.slope.shape[:2]
+    def begin(self, load: Tensor, together: Tensor, genes: int) -> _State:
+        """A state for so many genes that prefers nothing, but for this law of the load, and that own RNA grows as it does ``together`` [types]."""
+        M = len(together)
         kinds, pieces = self.pieces.shape[:2]
         full = lambda shape, value: torch.full(shape, value, device=self.device)
-        return _State(full((M, kinds), 0.5), full((M, kinds, pieces), 1.0 / pieces), 0.5, load, full((readings,), 1.0 / readings), t.together.clone(), full((M,), EVEN[0]).double(), full((), 2 * EVEN[0]).double(), full((G, self.E), 0.0))
+        return _State(full((M, kinds, 2), 0.5), full((M, kinds, pieces), 1.0 / pieces), full((), 0.5), load, full((self.L,), 0.0).to(load.dtype), together.clone(), full((M,), EVEN[0]).double(), full((), 2 * EVEN[0]).double(), full((genes, 2 * self.L), 0.0), full((genes,), 0.0), full((SORTS,), 0.75 / SORTS).double(), full((2, M), 0.0).double())
 
-    def fit(self, rate: Tensor, t: _Tables, kind: Tensor, spectra: list[Tensor] | None, rounds: int, state: _State | Tensor, learn: bool = True) -> dict:
-        """Posterior of eta for every gene, from all types [M, G].  Learned besides (``state``, or a law of the load to begin with): what own RNA is like, and (``learn``) from the genes that can tell the law of the load and how many genes follow which reading of the empty droplets (``spectra``)."""
-        M, G = kind.shape
-        state = state if isinstance(state, _State) else self.begin(state, 1 if spectra is None else len(spectra), t)
-        if spectra is None:
-            state = state._replace(nobody=1e-6)
-        law, eye = self._law(state.load, state.agree, spectra, G), torch.eye(M, dtype=F64, device=self.device) / PACE_SPREAD ** 2
-        storage = None
-        if rate.device.type == 'cpu':
-            import torch.backends.opt_einsum as oe
-            if not oe.enabled:
-                storage = rate.new_empty(M * M * min(G, GENES) * self.E)
+    @staticmethod
+    def either(mine: Tensor, others: Tensor, shares: Tensor) -> tuple[Tensor, Tensor]:
+        """Log likelihood of genes [V, ..., G] of which these ``shares`` [V, sorts] are of other sorts, given what is said if a gene is not (``mine``) and if it is of either (``others`` [sorts, V, ..., G]); and the chance of every other sort [sorts, V, ..., G]."""
+        shares = shares.T.reshape(*shares.T.shape, *[1] * (mine.dim() - 1))
+        each = torch.cat([(mine.double() + torch.log1p(-shares.sum(0)))[None], (others + torch.log(shares)).expand(-1, *mine.shape)])
+        both = torch.logsumexp(each, 0)
+        return both, torch.exp(each[1:] - both)
+
+    def fit(self, rate: Tensor, t: _Tables, kind: Tensor, rounds: int, state: _State, alike: Tensor, learn: bool = True, rate_basis: Tensor | None = None) -> dict:
+        """Posterior of eta for every gene, from all types [M, G], in explanations side by side [V].  ``alike`` [G]: log likelihood of the gene's rates if all types make it alike; if every type makes it at a rate of its own that is one of its own rates.  Learned besides, from this ``state`` on: what own RNA is like, and (``learn``) from the genes that can tell the law of the load."""
+        (M, G), asked, told = kind.shape, t.asked, (kind > 0).any(0)
+        V = state.load.shape[0]
+        where, E = (asked.at + 2 * self.L - state.load.shape[1])[:, None].expand(-1, G, -1), asked.at.shape[1]
+        slope = torch.cat([t.slope, t.flat.expand(*t.slope.shape[:3], 1)], 3)  # at every level; and last if every type makes the gene, whatever its level
+        deviations = torch.cat([state.deviation.gather(2, where), state.drift[..., None]], 2)
+        law, eye, best = self._law(state.load, asked, told), torch.eye(M, dtype=F64, device=self.device) / PACE_SPREAD ** 2, None
+        pieces0, K_kinds, P_pieces, J_grid = self.pieces[0], self.pieces.shape[0], self.pieces.shape[1], self.pieces.shape[2]
+        r_tot_all = rate @ pieces0.T if rate_basis is None else rate_basis
+        # Precompute per-chunk loop-invariant interpolation indices, kind maps, and reusable scratch buffers
+        chunks = []
+        v_off = (torch.arange(V, device=self.device)[:, None, None] * (M * K_kinds))
+        b_off = (torch.arange(M, device=self.device)[None, :, None] * K_kinds)
+        max_gc = min(G, GENES)
+        scan_buf = rate.new_empty((V, M, max_gc, J_grid))
+        lo_buf = rate.new_empty((V, M, max_gc, E))
+        hi_buf = rate.new_empty((V, M, max_gc, E))
+        for a in range(0, G, GENES):
+            g = slice(a, a + GENES)
+            part, k = t.genes(g), kind[:, g]
+            gc = k.shape[1]
+            asks = (k == 0).any(0).float()[:, None]
+            prep = _read_prep(part.where, J_grid, rate.dtype)
+            flat_idx = (v_off + b_off + k[None]).reshape(-1)
+            one_hot_k = torch.nn.functional.one_hot(k, K_kinds).to(rate.dtype)
+            chunks.append((g, gc, part, k, asks, prep, flat_idx, one_hot_k, rate[:, g], r_tot_all[:, g], slope[:, :, g]))
+        of_ones_all = torch.nn.functional.one_hot(kind, K_kinds).to(rate.dtype)
         for it in range(rounds + 1):
-            sums, found = None, []
-            for a in range(0, G, GENES):                                       # genes that are handled at once
-                g = slice(a, a + GENES)
-                part, k, deviation = t.genes(g), kind[:, g], state.deviation[g]
-                tell = k > 0
-                if rate.device.type == "cpu":
-                    seen, every, move, doubt, made, pull, bend, norm = _peer_sum(self, rate[:, g], part, k, state, deviation)
-                    density = None
-                else:
-                    parts, makes, density = self.seen(rate[:, g], part, k, state.silent, state.own, state.pace, state.spread, deviation)
-                    seen, every, move, doubt = self.together(parts.sum(1), state.nobody, state.common, deviation, t.grows)
-                    norm = None
-                if learn and it < rounds:
-                    told = tell.any(0)
-                    state = state._replace(**self._learn(seen[told], state, None if spectra is None else [v[g][told] for v in spectra]))
-                    law = self._law(state.load, state.agree, spectra, G)       # genes that decide about the load are never more than one block
-                score = torch.logsumexp(law[g] + seen, 1).double().sum()
-                post = torch.softmax(law[g] + seen, 1)
-                found.append((post, ((1 - every) * post).sum(1), deviation + move, doubt))
+            sums, found, pairs_ = None, [], []
+            basis_j = torch.matmul(state.own, pieces0)                         # [V, M, K, J]
+            basis_j_flat = basis_j.reshape(-1, J_grid)
+            own_flat = state.own.reshape(-1, P_pieces)
+            for g, gc, part, k, asks, (left, right, w0, w1), flat_idx, one_hot_k, rg, rtg, slg in chunks:
+                deviation, chances = deviations[:, g], self.chances(state.silent, k)
+                scan = scan_buf.view(-1)[:V * M * gc * J_grid].view(V, M, gc, J_grid)
+                lo = lo_buf.view(-1)[:V * M * gc * E].view(V, M, gc, E)
+                hi = hi_buf.view(-1)[:V * M * gc * E].view(V, M, gc, E)
+                torch.index_select(basis_j_flat, 0, flat_idx, out=scan.view(-1, J_grid))
+                scan.mul_(rg[None])
+                if it == rounds:
+                    lost = torch.gather(scan, -1, right) * part.part / STEP
+                scan.cumsum_(-1)
+                from_val = self._strayed(_read_prepared(scan, left, right, w0, w1, lo, hi), part.blur, part.asked.S).clamp(min=1e-30)
+                far, pull, bend = self.follows(part, slg, state.pace, state.spread, deviation)
+                says = torch.stack([torch.log(from_val) + far[..., :E], part.level])
+                seen, pairs, none, expected = self.together(says, self.heard(says, chances), says[1].sum(1, keepdim=True) - says[1], chances, state.nobody[:, None, None, None] * asks * asked.foreign)
+                makes = pairs[0].sum(0)
+                made = torch.cat([makes, torch.ones_like(makes[..., :1])], 3)
+                pull, bend = made * pull, made * bend
+                seen, move, doubt = self.deviates(torch.cat([seen[:, 0], far[..., E:].sum(1)], 2), pull.sum(1), bend.sum(1), state.common[:, None, None], deviation)
+                seen, grown = seen[..., :E], seen[..., E].double()
+                own_bg = torch.index_select(own_flat, 0, flat_idx).view(V, M, gc, P_pieces)
+                norm_bg = (rtg[None] * own_bg).sum(-1).clamp(min=1e-30)
+                rivals = torch.stack([alike[g].expand_as(grown), torch.log(norm_bg).double().sum(1)]) + grown
+                own, post = torch.logsumexp(law[:, g] + seen, 2).double(), torch.softmax(law[:, g] + seen, 2)
+                both, other = self.either(own, rivals, state.others)
+                chance, quiet = (1 - other.sum(0)).clamp(min=0), (1 - makes) * post[:, None]
+                found.append((both, post, deviation + move, doubt, chance, own, other.transpose(0, 1), rivals.transpose(0, 1), grown, (expected * post[:, None]).sum(3), quiet.sum(3)))
                 if it < rounds:
-                    if rate.device.type != "cpu":
-                        made = torch.where(tell[..., None], makes, every)
-                        pull, bend = parts[1] + every * parts[5], parts[2] + every * parts[6]
-                        if t.grows:
-                            pull, bend = parts[1] + parts[5], parts[2] + parts[6]
-                    s2, c2, new = state.spread.float()[:, None, None] ** 2, state.common.float() ** 2, deviation + move
-                    known = post * (1 - doubt * (TAIL + 1) / (TAIL * c2 + deviation ** 2)).clamp(min=0)          # how much is known of a gene's deviation
-                    now = (*self.own_growth(pull, bend, torch.ones_like(made) if t.grows else made, post, move, doubt, s2 / (part.error + s2), storage),
-                           self.count(rate[:, g], density, (made * post).sum(-1), k, norm=norm), found[-1][1][~tell.all(0)].double().sum(), (~tell.all(0)).double().sum(),
-                           (known * ((TAIL + 1) / (TAIL + new ** 2 / c2) * new ** 2 + doubt)).double().sum(), known.double().sum(), score)
-                    sums = now if sums is None else tuple(x + y for x, y in zip(sums, now))
+                    weight, s2, c2 = torch.cat([post * chance.float()[..., None], other.sum(0).float()[..., None]], 2), state.spread.float()[..., None, None] ** 2, state.common.float()[:, None, None] ** 2
+                    known, new = weight * (1 - doubt * (TAIL + 1) / (TAIL * c2 + deviation ** 2)).clamp(min=0), deviation + move          # how much is known of a gene's deviation
+                    w_sp = ((makes * weight[:, None, :, :E]).sum(3) + other[1][:, None].float()) / norm_bg
+                    times_c = torch.matmul((w_sp[..., None] * one_hot_k[None]).transpose(2, 3), rtg[None])
+                    now = (*self.own_growth(pull, bend, made, weight[:, None], move[:, None], doubt[:, None], s2 / (part.error + s2)), (known * ((TAIL + 1) / (TAIL + new ** 2 / c2) * new ** 2 + doubt)).double().sum((1, 2)), known.double().sum((1, 2)),
+                           times_c, ((none[:, 0] * weight[..., :E]).sum(2, keepdim=True) * asks).sum((1, 2), dtype=F64), (chance[..., None] * asks).sum((1, 2)), other.sum(2).T)
+                    pairs_.append((pairs * weight[:, None, :, :E]).sum(-1))
+                    if learn:                                                  # genes that decide about the load are never more than one block
+                        load, seats = self._learn(seen, state.load, asked, chance, told)
                 else:
-                    sums = (score,) if sums is None else (sums[0] + score,)
-            post, nobody, deviation, doubt = (torch.cat(v) for v in zip(*found))
+                    edge, loud = -self._strayed(lost, part.blur, part.asked.S) / from_val, makes * post[:, None]
+                    now = tuple(torch.stack([torch.einsum("vbg,vg->vb", v[..., sort].sum(3), chance.float()) for sort in (slice(asked.S), slice(asked.S, None))], 1).double() for v in (quiet * part.pull + loud * edge, quiet * part.bend + loud * edge ** 2))
+                sums = now if sums is None else tuple(x + y for x, y in zip(sums, now))
+            found = tuple(torch.cat(v, d) for v, d in zip(zip(*found), (1, 1, 1, 1, 1, 1, 2, 2, 1, 2, 2)))
+            deviations, score = found[2], found[0].sum(1) + self.prior(state.pace, state.spread, t.together).sum(1) + self.prior(t.together[:, 0], state.common, t.together[:, 0])
+            now = score, *found, *state
+            best = now if best is None else tuple(torch.where((score > best[0]).view(-1, *[1] * (new.dim() - 1)), new, old) for new, old in zip(now, best))          # a round may make it worse, too
             if it == rounds:
                 break
-            matrix, vector, squares, weight, count, silent, open_, common, known, _ = sums
-            _A64 = (matrix + eye).double()
-            _b64 = (vector + (t.together - state.pace) / PACE_SPREAD ** 2).double()
-            if bool(torch.isfinite(_A64).all().item()) and bool(torch.isfinite(_b64).all().item()):
-                _dp, _info = torch.linalg.solve_ex(_A64, _b64)
-                if int(_info.item()) != 0 or not bool(torch.isfinite(_dp).all().item()):
-                    _ridge = torch.eye(_A64.shape[0], dtype=torch.float64, device=_A64.device) * max(1.0, float(_A64.abs().max().item()) * 1e-6)
-                    _dp, _info2 = torch.linalg.solve_ex(_A64.T @ _A64 + _ridge, _A64.T @ _b64)
-                    if int(_info2.item()) != 0 or not bool(torch.isfinite(_dp).all().item()):
-                        _dp = torch.zeros_like(_b64)
-            else:
-                _dp = torch.zeros_like(_b64)
-            pace = state.pace + _dp.to(state.pace.dtype)
-            nob_new = 1e-6 if spectra is None else min(max(float((silent + 0.5) / (open_ + 1)), 1e-4), 0.9999)
-            state = state._replace(**dict(zip(("silent", "own"), self.update(state.own, count))), nobody=nob_new, pace=pace.clamp(0.3, 3),
-                                   spread=self.even(squares * state.spread ** 2, weight), common=self.even(common, known), deviation=deviation)
-        score = sums[0] + self.prior(state.pace, state.spread, t.together).sum() + self.prior(t.together[:1], state.common[None], t.together[:1]).sum()
-        return dict(post=post, score=float(score), state=state, nobody=nobody, deviation=(deviation * post).sum(1), doubt=(doubt * post).sum(1))
+            if learn:
+                state, law = state._replace(load=load, seats=seats), self._law(load, asked, told)
+            matrix, vector, squares, weight, common, known, times, silent, open_, shared = sums
+            equations = torch.cat([matrix + eye, (vector + (t.together - state.pace) / PACE_SPREAD ** 2)[..., None]], 2).cpu().numpy()          # so few are solved faster on the processor
+            pace, pairs_ = state.pace + torch.as_tensor(np.linalg.solve(equations[..., :-1], equations[..., -1:])[..., 0], device=self.device), torch.cat(pairs_, -1)
+            state = state._replace(silent=self.silence(pairs_, of_ones_all), own=self.update(state.own, times), nobody=((silent + 0.5) / (open_ + 1)).clamp(1e-4, 0.9999).float(), pace=pace.clamp(0.3, 3),
+                                   spread=self.even(squares * state.spread ** 2, weight), common=self.even(common, known), others=(shared + 0.5) / (G + (SORTS + 1) / 2))
+        (pull, bend), (score, both, post, deviations, doubt, chance, own, other, rivals, grown, expected, quiet, *state) = sums, best
+        state = _State(*state)
+        score, levels = score - 0.5 * (state.lift / LIFT).square().sum((1, 2)), deviations[..., :E]
+        deviation = (levels * post).sum(2)
+        kept = deviation[..., None].repeat(1, 1, 2 * self.L).scatter_(2, where, levels)          # for levels that were not looked at that of the others
+        return dict(post=post, level=(asked.soup * post).sum(2), score=score, each=both, state=state._replace(deviation=kept, drift=deviations[..., E], lift=state.lift + (pull - state.lift / LIFT ** 2) / (bend + 1 / LIFT ** 2)), deviation=deviation, doubt=(doubt[..., :E] * post).sum(2), alone=chance, own=own, other=other, rivals=rivals, grown=grown, expected=expected * chance[:, None], quiet=quiet * chance[:, None])
 
-    def _learn(self, seen: Tensor, state: _State, spectra: list[Tensor] | None) -> dict:
-        """Law of the load and shares of the readings, given what every gene says about its eta [G, E].  Before that every load is as likely as any other."""
-        like, now, share = torch.exp(seen - seen.max(1, keepdim=True).values), state.load, state.agree
-        if spectra is None:
-            for _ in range(10):
-                r = like * now
-                now = (r / r.sum(1, keepdim=True).clamp(min=1e-30)).sum(0) + 1 / self.E
-                now = now / now.sum()
-            return dict(load=now)
-        fits, stray = self._loads(like, spectra), LAWLESS * like.mean(1)
-        for _ in range(5):
-            total = (torch.log((1 - LAWLESS) * torch.einsum("r,rge->ge", share, fits) + stray[:, None])).double().sum(0)
-            now = torch.softmax(total, 0)
-            r = share[:, None] * (fits @ now.float())
-            share = (r / r.sum(0).clamp(min=1e-30)).sum(1) + 1.0
-            share = share / share.sum()
-        k = int(total.argmax())                                                # the load between two points of the grid
-        if 0 < k < self.E - 1:
-            a, b, c = (float(total[k + d]) for d in (-1, 0, 1))
-            off = k + 0.5 * (a - c) / min(a - 2 * b + c, -1e-9) - float(now @ torch.arange(self.E, dtype=F64, device=self.device))
-            off = max(min(off, 1.0), -1.0)
-            now = (1 - abs(off)) * now + abs(off) * torch.roll(now, 1 if off > 0 else -1)
-        return dict(load=now.float(), agree=share)
+    def _learn(self, seen: Tensor, now: Tensor, asked: _Asked, chance: Tensor, told: Tensor) -> tuple[Tensor, Tensor]:
+        """Law of the levels over genes [V, grid], each counted with its ``chance`` [V, G], given what every gene says about its own level [V, G, E]: one bump of soup, and of own RNA either nothing or another bump, of leaks; from genes that a type can judge alone (``told`` [G]).  And how many of all would have their soup at every level of the grid, if they had any."""
+        S, where = asked.S, asked.at.cpu().numpy() % self.L
+        for _ in range(2):
+            post = torch.softmax(seen + self._law(now, asked, told), 2)
+            count, found = torch.einsum("svg,vge->sve", torch.stack([chance * told, torch.where(told, chance, 1.0)]).to(seen.dtype), post).double().cpu().numpy()
+            soup, leak = [_bump(count[:, :S], ETA[where[:, :S]], 1.0)] if S else [], _bump(count[:, S + 1:], ETA[where[:, S + 1:]], OF_LEAKS)
+            leak[:, 0] = count[:, S] + 0.5
+            law = np.concatenate([*soup, leak], 1)
+            now = torch.as_tensor(law / law.sum(1, keepdims=True), dtype=now.dtype, device=self.device)
+        seats = np.zeros((len(count), self.L))
+        np.put_along_axis(seats, where[:, :S], found[:, :S], 1)
+        return now, torch.as_tensor(seats, dtype=now.dtype, device=self.device)
 
-    def judge(self, rate: Tensor, t: _Tables, kind: Tensor, post: Tensor, nobody: Tensor, pace: Tensor, spread: Tensor, deviation: Tensor, doubt: Tensor, parent: Tensor | None = None, rounds: int = 12) -> tuple[Tensor, Tensor]:
-        """More types [B, G] against known levels: chance that they do not make the gene, and the part of their rate that is foreign.
+    def judge(self, rate: Tensor, t: _Tables, more: Tensor, rise: Tensor, amount: Tensor | float, kind: Tensor, post: Tensor, under: Tensor, expected: Tensor, usual: tuple[Tensor, Tensor] | None, pace: Tensor, spread: Tensor, deviation: Tensor, doubt: Tensor, rounds: int = 3) -> tuple[Tensor, Tensor, Tensor]:
+        """More types [B, G] against known levels: chance that they do not make the gene; that they show foreign RNA only; and the part of their rate that is foreign.
 
-        ``deviation`` [G] of every gene's exponent in all types alike, and the variance of its error (``doubt``).
-        ``parent``: the same chance for the lineage a state belongs to.  A state does as its lineage does, except for a
-        share of genes that is learned.
+        ``more``, ``rise``, ``amount``: as for ``tables``.  ``under`` [G]: soup under leaks, relative to the reference.  ``deviation`` [G] of every gene's exponent in all types alike, and the variance of its error (``doubt``).
+        ``expected`` [B, G]: the first of these chances, as far as others tell: relatives, or for a state its type.  How far
+        that can be relied on is learned.  ``usual``, for states: what they would show if they made as much of the gene, for
+        their depth, as their type does (log, relative to the reference [B, G]), and the likelihood of every rate relative to
+        that [B, G, J].  A state that makes what its type makes makes about as much of it; how nearly is learned, too.
         """
-        q, (K, B) = post, self.pieces.shape[:2]
-        silent, own = torch.full((len(kind), K), 0.5, device=self.device), torch.full((len(kind), K, B), 1.0 / B, device=self.device)
-        copied = torch.full((len(kind), 1), 0.9 if parent is not None else 0.0, device=self.device)
-        s = (torch.exp(t.level) * q).sum(-1)
+        K, S, q, more = len(self.pieces), t.asked.S, post, more.float()[..., None]
+        begin = torch.tensor([0.05, 0.95], device=self.device)
+        silent, others = begin.expand(len(kind), K, 2), torch.stack([1 - expected, expected])
         grown = torch.exp(self.strays(t.exponent - t.slope * (pace.float()[:, None, None] + deviation.float()[:, None]), t.error + t.slope ** 2 * doubt.float()[:, None], spread.float()[:, None, None]))
-        of_j = torch.nn.functional.one_hot(kind, K).to(rate.dtype)
-        of_j_sum = of_j.sum(1)[..., None]
-        k_pos = kind > 0
-        work = torch.empty_like(rate, memory_format=torch.contiguous_format) if rate.device.type == "cpu" else None
-        read = _upper_map(self, rate, kind, t.where, t.stray, work) if work is not None else None
+        soup, leak = amount * (t.asked.soup + (t.asked.leak > 0) * under[:, None]), self.risen(rise, t.asked) * t.asked.leak
+        foreign = (soup + more) / (torch.maximum(soup, leak) + more)           # part of what a silent type shows
+        shows = torch.exp(t.level) * q
+        s, of = shows.sum(-1), self.of_kind(kind, torch.ones_like(expected))
+        ways = [(rate, t.where, self.pieces)] if usual is None else [(usual[1], t.where + usual[0][..., None] / STEP, self.near), (rate, t.where, self.pieces)]          # own RNA if the type makes the gene, and if it does not
+        weights = [torch.full((len(kind), K, pieces.shape[1]), 1.0 / pieces.shape[1], device=self.device) for *_, pieces in ways]
         for it in range(rounds + 1):
-            if read is not None:
-                basis = torch.einsum("bkp,kpj->bkj", own, self.pieces)
-                made_raw, norm2d = read(basis)
-            else:
-                density = self.density(own, kind)
-                table = rate * density
-                made_raw, norm2d = self._from(table, t.where, t.stray, return_norm=True)
-            made = made_raw.clamp(min=1e-30)
-            o = (made * grown * q).sum(-1)
-            alone = torch.where(k_pos, torch.gather(silent, 1, kind), nobody)
-            prior = (alone if parent is None else copied * parent + (1 - copied) * alone).clamp(0, 1)
-            total = (prior * s + (1 - prior) * o).clamp(min=1e-30)
-            p = prior * s / total
+            densities = [self.density(w, kind, pieces) for w, (*_, pieces) in zip(weights, ways)]
+            above = [self._from(r * density, where, t.blur, S).clamp(min=1e-30) for (r, where, _), density in zip(ways, densities)]
+            o = torch.stack([(a * grown * q).sum(-1) for a in above]).expand(2, -1, -1)          # [others, B, G]
+            chance = torch.gather(silent, 1, kind[..., None].expand(-1, -1, 2)).permute(2, 0, 1) * others
+            makes = (others - chance) * o
+            total = (chance.sum(0) * s + makes.sum(0)).clamp(min=1e-30)
+            p = chance.sum(0) * s / total
             if it == rounds:
                 break
-            silent, own = self.update(own, self.count(rate, None, 1 - p, kind, norm=norm2d, of=of_j, of_sum=of_j_sum, work=work))
-            if parent is not None:
-                copied = (copied * (parent * s + (1 - parent) * o) / total).mean(1, keepdim=True).clamp(0.01, 0.99)
-        if read is not None:
-            table = rate * basis[torch.arange(len(kind), device=kind.device)[:, None], kind]
-        part = self._from(table * torch.exp(-self.x), t.where, t.stray) * torch.exp(self.first + STEP * t.where) / made
-        part = (part.clamp(0, 1) * made * grown * q).sum(-1) / o.clamp(min=1e-30)
-        return p.double(), (p + (1 - p) * part).double().clamp(0, 1)
+            silent, every = (torch.einsum("bgk,rbg->bkr", of, v) for v in (chance * s / total, (chance * s + makes) / total))
+            silent = ((silent + begin) / (every + 1)).clamp(1e-4, 0.9999)
+            weights = [self.update(w, self.speak(r, density, self.of_kind(kind, m / total), pieces)) for w, (r, _, pieces), density, m in zip(weights, ways, densities, makes if len(ways) == 2 else [makes.sum(0)])]
+        parts = [(self._from(r * density * torch.exp(-self.x), where, t.blur, S) * torch.exp(self.last - STEP * where) / a).clamp(0, 1) for (r, where, _), density, a in zip(ways, densities, above)]          # level over all that is shown
+        parts = torch.stack([(part * foreign * a * grown * q).sum(-1) for part, a in zip(parts, above)]).expand(2, -1, -1) / o.clamp(min=1e-30)
+        only, leaks = p * shows[..., :S].sum(-1) / s.clamp(min=1e-30), p * (shows * foreign)[..., S:].sum(-1) / s.clamp(min=1e-30)
+        return p.double(), only.double(), (only + leaks + (makes / total * parts).sum(0)).double().clamp(0, 1)
 
 
 # --------------------------------------------------------------------------- single droplets
@@ -1215,12 +1121,12 @@ AMOUNTS = np.exp(np.linspace(math.log(0.25), math.log(4.0), 9))        # soup in
 
 
 def _makers(types: _Types, main: list[int]) -> tuple[Tensor, Tensor]:
-    """Highest rate of every gene among the main types, per droplet and per molecule of the droplet (one standard deviation on the safe side)."""
+    """Highest rate of every gene among these types, per droplet and per molecule of the droplet (one standard deviation on the safe side)."""
     rate = ((types.Y[main] - torch.sqrt(types.Y[main])) / types.n[main][:, None]).clamp(min=0)
     return rate.max(0).values, (rate / types.depth[main][:, None]).max(0).values
 
 
-def _second_lineages(blocks: Blocks, types: _Types, main: list[int], depth: Tensor, level: Tensor, exchange: Tensor, silent: Tensor, rest: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+def _second_lineages(blocks: Blocks, types: _Types, main: list[int], depth: Tensor, level: Tensor, exchange: Tensor, silent: Tensor, rest: Tensor, expected: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     """RNA of a second lineage in single droplets: a second cell, a cell between two states, a cell filed under the wrong type.
 
     Judged on the genes the droplet's type does not make (at the soup's level, or e^PROOF times below another type), all
@@ -1235,7 +1141,7 @@ def _second_lineages(blocks: Blocks, types: _Types, main: list[int], depth: Tens
     unmade = torch.where(per_molecule <= math.exp(-PROOF) * _makers(types, main)[1], torch.ones_like(silent), silent)
     unmade = torch.where(unmade > 0.02, unmade, torch.zeros_like(unmade))
     profile = (rest[main] / types.depth[main][:, None]).float()
-    soup_total = (unmade @ level)[types.type_of]
+    soup_total = (unmade @ level)[types.type_of] * expected
     second_total = (unmade.float() @ profile.T).double()[types.type_of]
     share = torch.as_tensor(SHARES, dtype=torch.float32, device=dev)
     amount = torch.as_tensor(AMOUNTS, dtype=torch.float32, device=dev)
@@ -1247,14 +1153,15 @@ def _second_lineages(blocks: Blocks, types: _Types, main: list[int], depth: Tens
             keep = unmade[types.type_of[r], g] > 0
             r, g, y = r[keep], g[keep], y[keep].double()
             c = types.type_of[r]
-            m = (level[g] + exchange[c, g] * depth[r] + rest[c, g] * types.rel[r]).clamp(min=1e-9)
+            soup = level[g] * expected[r]
+            m = (soup + exchange[c, g] * depth[r] + rest[c, g] * types.rel[r]).clamp(min=1e-9)
             th, e = types.theta[g], types.odd[c, g]
             usual = torch.exp(torch.lgamma(y + th) - torch.lgamma(th) - torch.lgamma(y + 1) + y * torch.log(m / (th + m)) - th * torch.log1p(m / th))
             start = (ODD_FOLD * m).clamp(min=1.5)
             stray = (e * torch.where(y > start, start / y ** 2, torch.zeros_like(y))).float()[:, None]
             usual = ((1 - e) * usual).float()[:, None]
             more = (profile[:, g].T[:, :, None] * (share[None] * depth[r].float()[:, None])[:, None]).reshape(len(r), K * F)
-            more = torch.cat([level[g].float()[:, None] * (amount[None] - 1), more], 1)
+            more = torch.cat([soup.float()[:, None] * (amount[None] - 1), more], 1)
             m, y, th = m.float()[:, None], y.float()[:, None], th.float()[:, None]
             gain = y * torch.log1p(more / m) - (y + th) * torch.log1p(more / (th + m))
             gain = torch.log((usual * torch.exp(gain.clamp(max=60)) + stray + 1e-30) / (usual + stray + 1e-30)) + more
@@ -1276,10 +1183,11 @@ def _second_lineages(blocks: Blocks, types: _Types, main: list[int], depth: Tens
         prior = p[:, :A][informed].sum(0) + 1.0
         prior = prior / prior.sum()
     molecules = (p[:, A:].reshape(n, K, F) * share.double()).sum(2) * depth[:, None] / chance[:, None].clamp(min=1e-12)
-    return chance, molecules, (p[:, :A] * amount.double()).sum(1) + chance
+    return chance, molecules, ((p[:, :A] * amount.double()).sum(1) + chance) * expected
 
 
 # --------------------------------------------------------------------------- molecules swapped between droplets
+@cache
 def _given_swapped() -> tuple[np.ndarray, np.ndarray]:
     """Law of a type's share of other cells' RNA [swapped share r, share of the type]: if it is swapped molecules only, up to SWAP_DIFFER, and if there is anything on top of them (r + m, any m on the grid)."""
     K, x = len(FOREIGN), np.log(FOREIGN[1:])
@@ -1287,12 +1195,13 @@ def _given_swapped() -> tuple[np.ndarray, np.ndarray]:
     only[0, 0] = 1.0
     only[1:, 1:] = np.exp(-0.5 * ((x[None] - x[:, None]) / SWAP_DIFFER) ** 2)
     at = np.interp(FOREIGN[:, None] + FOREIGN[None, 1:], FOREIGN, np.arange(K))
-    more = np.stack([(np.clip(1 - np.abs(at - k), 0, 1)).mean(1) for k in range(K)], 1)
+    low = np.minimum(at.astype(int), K - 2)
+    more = np.stack([np.bincount(i, 1 - (v - i), K) + np.bincount(i + 1, v - i, K) for i, v in zip(low, at)]) / (K - 1)
     return only / only.sum(1, keepdims=True), more
 
 
-def _swapped_shares(curves: np.ndarray, soup: np.ndarray, proof: float) -> tuple[list[float], float, float]:
-    """Share of swapped molecules in every main type and in the average one, times how far they have to be believed; and the log evidence for them.  Where there is soup they are as likely as not, else they need some ``proof``.
+def _swapped_shares(curves: np.ndarray, soup: np.ndarray) -> tuple[list[float], float]:
+    """Share of swapped molecules in every main type and in the average one.  Where there is soup they are as likely as not; without soup nothing tells them from leaks, and there are none.
 
     ``curves``: what every type says about its share of other cells' RNA (log likelihood [types, FOREIGN]); it is a sum over
     genes whose errors are not independent, and counts half.  ``soup``: share of soup in the droplets of every type.  Its
@@ -1307,21 +1216,24 @@ def _swapped_shares(curves: np.ndarray, soup: np.ndarray, proof: float) -> tuple
     alone, above, odd, share = 0.9 * like @ only.T, 0.9 * like @ more.T, 0.1 * like.mean(1, keepdims=True), MORE[:, None, None]
     each = (1 - share) * alone + share * above + odd + 1e-300                  # [MORE, types, r]
     law = np.log(each).sum(1)
-    none, law = np.logaddexp.reduce(law[:, 0]), law[:, 1:] + np.log(_swap_law()[1:])
-    evidence = float(np.logaddexp.reduce(law, None) - none)
+    law = law[:, 1:] + np.log(_swap_law()[1:])
     p = np.exp(law - np.logaddexp.reduce(law, None))                           # of every r, if there is any, and of how many types hold more
     swapped = ((1 - share) * 0.9 * (like * FOREIGN) @ only.T + (share * above + odd) * FOREIGN) / each
-    claim = _claim(evidence - proof)
-    return (claim * np.einsum("mtr,mr->t", swapped[:, :, 1:], p)).tolist(), float(claim * p.sum(0) @ FOREIGN[1:]), evidence
+    claim = float(soup.max() > 0)
+    return (claim * np.einsum("mtr,mr->t", swapped[:, :, 1:], p)).tolist(), float(claim * p.sum(0) @ FOREIGN[1:])
 
 
 # --------------------------------------------------------------------------- one sample
-STRAY = [0.05, 0.1, 0.2, 0.3]               # how far a gene's level may differ from type to type; the likeliest is taken
-FOREIGN = np.r_[0.0, 0.0005 * np.exp(0.25 * np.arange(27))]            # share of a type's depth that is other cells' RNA: 0, or 0.05 to 33 %
-COARSE = [0, *range(3, 28, 3)]              # every third of them: steps of a factor 2
+STRAY = 0.05, 0.1, 0.2, 0.3                 # how far a gene's soup may differ from type to type; the likeliest is taken
+FINER = 8                       # steps of the next grid in a quarter (log), which is about how well a type can tell its share
+FOREIGN = np.r_[0.0, 0.0005 * np.exp(0.25 / FINER * np.arange(30 * FINER + 1))]            # share of a type's depth that is other cells' RNA: 0, or 0.05 to 90 %
+COARSE = [0, *range(3 * FINER, len(FOREIGN), 3 * FINER)]     # every so many of them: steps of a factor 2
 MORE = (np.arange(10) + 0.5) / 10           # share of the types that hold second or misfiled cells besides swapped molecules: anything is as likely
-LAWLESS = 0.001                 # share of genes whose level has nothing to do with the empty droplets
-LAST = 15                       # rounds of fitting that every explanation gets before they are compared
+ROUNDS = 5                      # of fitting at once; what is compared at last is fitted until that many more add less than half a unit of log likelihood
+LOOSE = 0.4, 0.6, 0.8              # grid of how far leaks stray from type to type (log units): own expression differs from type to type; what is the same share of a gene everywhere is foreign
+MISFILED = 0.0, 0.25, 0.5, 1.0              # grid of how far the RNA that second and misfiled cells bring into a type strays from the profile of all cells, and from its growth with depth: not at all if all types hold the same, much where types are cut out of a continuum
+SORTS = 2                       # of own RNA, besides that which only some types make
+ALIKE = 0.1, 0.15, 0.2, 0.3, 0.4, 0.6, 0.8      # grid of how far types stray (log units) in genes that all of them make alike
 
 
 def _swap_law() -> np.ndarray:
@@ -1331,24 +1243,71 @@ def _swap_law() -> np.ndarray:
 
 
 def _shifted(H: Tensor, steps: int) -> Tensor:
-    """The law of the load, moved."""
-    if steps == 0:
-        return H
-    H = torch.roll(H, steps)
-    (H[:steps] if steps > 0 else H[steps:]).zero_()
-    return (H + 1e-9) / (H + 1e-9).sum()
+    """The law of the soup's levels, moved."""
+    there, H = H.sum(), torch.nn.functional.pad(H, (steps, -steps)) + 1e-9
+    return H / H.sum() * there
 
 
-def _shares_law(foreign: list[int], i: int | None = None) -> np.ndarray:
-    """Log prior of the types' shares of other cells' RNA, whether molecules were swapped or not (even odds).  With ``i``: of every share that type i may hold, the others given.
+def _shares_law(foreign: list[int], i: int | None = None, shares: np.ndarray | None = None) -> np.ndarray:
+    """Log prior of the types' shares of other cells' RNA, whether molecules were swapped or not (even odds).  With ``i``: if type i held each of these ``shares`` instead."""
+    total, each = _with_swapped(foreign), _law_of_a_share()
+    return np.logaddexp.reduce(total if i is None else total[..., None] - each[:, :, [foreign[i]]] + each[:, :, shares], (0, 1))
 
-    The best point of a type's curve stands for all of it: a type that holds swapped molecules only pays nothing for its share.
+
+def _peak(near: np.ndarray, good: np.ndarray) -> np.ndarray:
+    """The best share [V, types], given how ``good`` three are [V, types, 3], the present one and one on each side (``near``): where the parabola through them has its peak, at most twice as far away; if it has none, or there is nothing on one side, the best of the three."""
+    (now, below, above), (at, low, high) = np.moveaxis(good, 2, 0), np.moveaxis(near, 2, 0)
+    bend = np.minimum(below - 2 * now + above, -1e-9)
+    peak = at + np.round(FINER * np.clip(0.5 * (below - above) / bend, -2, 2)).astype(int)
+    inside = (below - 2 * now + above < -1e-9) & (low > 0) & (low < at) & (at < high)
+    return np.where(inside, np.clip(peak, 1, len(FOREIGN) - 1), np.take_along_axis(near, good.argmax(2)[..., None], 2)[..., 0])
+
+
+@cache
+def _law_of_a_share() -> np.ndarray:
+    """Log prior of a type's share, given how many of the types hold MORE than swapped molecules, and every share of those [MORE, r, share].
+
+    The best point of a type's curve stands for all of it, FINER steps: a type that holds swapped molecules only pays nothing for its share.
     """
-    only, more = _given_swapped()
-    share = MORE[:, None, None]
-    each = np.log(0.9 * ((1 - share) * only / only.max(1, keepdims=True) + share * more) + 0.1 / len(FOREIGN))          # [MORE, swapped share, share of a type]
-    total = np.log(0.5 * np.eye(1, len(FOREIGN))[0] + 0.5 * _swap_law() + 1e-300) - math.log(len(MORE)) + each[:, :, foreign].sum(2)
-    return np.logaddexp.reduce(total if i is None else total[..., None] - each[:, :, [foreign[i]]] + each, (0, 1))
+    (only, more), share = _given_swapped(), MORE[:, None, None]
+    return np.log(0.9 * ((1 - share) * only / only.max(1, keepdims=True) + FINER * share * more) + 0.1 * FINER / len(FOREIGN))
+
+
+def _with_swapped(foreign: list[int]) -> np.ndarray:
+    """Log prior of these shares together with how many of the types hold MORE than swapped molecules, and every share of those [MORE, r]."""
+    return np.log(0.5 * np.eye(1, len(FOREIGN))[0] + 0.5 * _swap_law() + 1e-300) - math.log(len(MORE)) + _law_of_a_share()[:, :, foreign].sum(2)
+
+
+def _beyond(foreign: list[int], shares: Tensor) -> Tensor:
+    """What part of these ``shares`` [B] of other cells' RNA is more than the swapped molecules that all types hold, given the types' shares, if molecules were swapped."""
+    p = np.exp(_with_swapped(foreign)[:, 1:])
+    return (1 - float(p.sum(0) @ FOREIGN[1:] / p.sum()) / shares.clamp(min=1e-9)).clamp(min=0)
+
+
+def _mean_profile(share: Tensor, bulk: Tensor, Y: Tensor) -> Tensor:
+    """The profile ``bulk`` of all cells, or the mean over types (rows of molecules ``Y``) each of which counts by a power of its RNA, 0 (all alike) to 3/4: that which is nearest to the profile ``share``."""
+    part, P = Y.sum(1) / Y.sum(), Y / Y.sum(1, keepdim=True).clamp(min=1e-12)
+    weight = part ** (torch.arange(4, dtype=F64, device=Y.device)[:, None] / 4)
+    means = torch.cat([bulk[None], weight / weight.sum(1, keepdim=True) @ P]).clamp(min=1e-30)
+    return means[(torch.log(means) @ share).argmax()]
+
+
+def _held_share(says: Tensor) -> float:
+    """Share of the genes that the soup holds, given how much better each of them is explained if it does (log likelihood ratio)."""
+    share = (torch.arange(100, dtype=F64, device=says.device) + 0.5)[:, None] / 100
+    law = torch.logaddexp(torch.log1p(-share), torch.log(share) + says.double()).sum(1)
+    return float(torch.softmax(law, 0) @ share[:, 0])
+
+
+class _Given(NamedTuple):
+    """What explanations side by side [V] expect, all with soup or all without."""
+    asked: _Asked
+    stray: tuple[Tensor, ...]       # three of [V, 1, 1, 1]
+    blur: tuple[Tensor, Tensor]     # [V, 1, E, E] of soup and of leaks
+    mixed: tuple[Tensor, ...]       # [V, B, shares], [V, B], [V, B, shares]: how genes follow depth (see ``_Growth``)
+    more: tuple[Tensor, Tensor]     # [V, B, G] RNA of other cells: swapped, and brought by second and misfiled cells
+    rise: Tensor                    # [V, 2, B]
+    state: _State
 
 
 class _Search:
@@ -1356,282 +1315,506 @@ class _Search:
 
     An explanation (``model``) holds, for every type, the share of ``foreign`` RNA that grows with its droplets' depth (index
     into FOREIGN), which is molecules swapped between droplets, at the same share in all types, and on top of them second and
-    misfiled cells; for the sample, how far levels ``stray`` from type to type, and whether the level ``grows`` with depth
-    and so is no soup ("everywhere": from type to type and within types, or "within" types only); and the ``state`` it was fitted to.
+    misfiled cells; for the sample, how far the levels of soup, and of leaks, ``stray`` from type to type; ``kappa``; and the ``state`` it was fitted to.
 
-    ``readings`` of the empty droplets, None if there are none: the soup's profile and laws of its error; ``share``: the
-    soup's profile as far as it is known.  RNA of other cells has the profile of all droplets, and that of the soup for genes
-    of cells that were not given (``outside``).
+    Every gene may instead be of another sort, that of own RNA which no type lacks: every type makes it at a rate of its own, or
+    all of them make it alike.  What is ``typical`` of the latter is learned once, without soup, and holds for all explanations:
+    such genes would else be taken for a lot of soup.
+
+    ``before``: an earlier search in the same types, whose explanations are where this one starts.
+    ``kind``: which (type, gene) pairs may prove soup (``_kind``), of all ``kinds``.  The soup has the profile ``share``: that of
+    the empty droplets, if there are any (``empties``: if they were counted).  Swapped RNA has the profile of all cells (``bulk``); of genes that
+    only the soup clearly holds (``outside``) it may have more.  ``counted``: evidence that the values are counts of molecules.
     """
 
-    def __init__(self, types: _Types, main: list[int], kind: Tensor, bulk: Tensor, bulk_depth: float, readings: list[tuple[Tensor, list[Tensor]]] | None, share: Tensor, outside: Tensor, genes: int):
-        self.types, self.main, self.kind, self.bulk_depth = types, main, kind, bulk_depth
-        self.profile = torch.where(outside, share, bulk)                       # of other cells' RNA; everything is measured against it
-        self.levels, self.reference, self.share = _Levels(9.0, types.device), bulk_depth * self.profile, share
-        self.laws = readings and [_placed(error, torch.log(soup.clamp(min=1e-300) / self.profile), RATIO[0], len(RATIO)) for soup, errors in readings for error in errors]
+    def __init__(self, types: _Types, main: list[int], kinds: Tensor, kind: Tensor, bulk: Tensor, bulk_depth: float, share: Tensor, outside: Tensor, genes: int, empties: bool, counted: float, before: "_Search | None" = None):
+        self.types, self.main, self.kinds, self.kind, self.bulk_depth, self.outside = types, main, kinds, kind, bulk_depth, outside
+        self.empties, self.counted = empties, counted
+        self.profile = torch.where(outside, share, bulk)                       # everything is measured against it
+        self.others = (types.Y.sum(0) - types.Y[main]) / types.Y.sum()         # [types, genes]: RNA of all other types, by its share of all RNA: what is foreign to a type and can be told from its own
+        self.swapped = torch.where(outside, torch.sqrt(share * bulk), bulk)    # of RNA of other cells.  What only the soup clearly holds is from cells that were not given, whose molecules are swapped, too, or was lost by those that were: its share is between that of the soup and that of the cells
+        self.shift = torch.round(torch.log(share.clamp(min=1e-30) / self.profile) / STEP).long()          # by how many steps the profile of the soup lies above that of all cells
+        self.cells = torch.round(torch.log(_mean_profile(share, bulk, types.Y[main]) / self.profile) / STEP).long()          # without soup, RNA in proportion to depth is the cells' own, which knows nothing of the empty droplets: of their profile it may have what a plain mean over the types has, not that of one rare type which itself is mostly soup
+        self.levels, self.reference = _Levels(9.0, types.device), bulk_depth * self.profile
         self.foreign = torch.as_tensor(FOREIGN, dtype=F64, device=types.device)
-        self.vague = torch.where(outside, SWAP_VAGUE, SWAP_KNOWN).float()      # how well this profile is known, gene by gene
+        self.vague = torch.where(outside, 0.5 * torch.log(share / bulk), SWAP_KNOWN).float()          # how well this profile is known, gene by gene
         self.measured = (*types.measured(main), types.flattened()[main])
-        count = types.Y[main].sum(0)
-        value = share * ((kind > 0) * types.n[main][:, None]).sum(0)           # soup molecules that types show which may not make the gene
+        tells = ~outside | (kind == 2).any(0)                                  # what only the soup clearly holds may still be made by every cell, as mitochondrial RNA: how much soup there is, other genes say
+        if not bool((types.Y[main].sum(0) * tells > 0).any()):
+            tells = torch.ones_like(tells)
+        count = types.Y[main].sum(0) * tells
+        value = share * tells * ((self.kind > 0) * types.n[main][:, None]).sum(0)           # soup molecules that types show which may not make the gene
         best = torch.zeros_like(count, dtype=torch.bool)
         best[torch.argsort(-value)[:genes // 2]] = True                        # half of them tell most about the soup, half about how own RNA grows
         best[torch.argsort(-(count * ~best))[:genes - genes // 2]] = True
         self.best_genes = torch.nonzero(best & (count > 0))[:, 0]
-        self.informative = int((count[self.best_genes] >= 10).sum())
-        self._known = {}
+        self.levels.kin = before.levels.kin if before else _relatives(_alikeness(types.rate[main] / types.depth[main][:, None]))
+        self._known, self.paid, self.shallowest, self.abreast = {}, {}, float(types.depth[main].min()), ABREAST if types.device.type == "cuda" else 1
         self._use(self.best_genes)
+        self._without(before)
 
     def _use(self, g: Tensor | slice) -> None:
         """Which genes the following steps are about."""
-        self.g = g
-        self.rates = self.levels.rates(self.types.Y[self.main][:, g], self.types.n[self.main], self.reference[g])
-        self.spectra = None if self.laws is None else [self.levels.spectrum(law[g]) for law in self.laws]
+        self.g, reference = g, self.reference[g]
+        self.rates = self.levels.rates(self.types.Y[self.main][:, g], self.types.n[self.main], reference)
+        self.rate_basis = self.rates[0] @ self.levels.pieces[0].T
+        self.follow = tuple(v[:, g] for v in self.measured)
+        self.foreign_rna = self.swapped[g] / reference, self.others[:, g] / reference          # what one molecule of other cells adds to every gene, relative to the reference: swapped, or brought by whole cells
 
-    def _follow(self, load: float) -> _Growth:
-        """How genes follow depth if droplets hold ``load`` soup molecules."""
-        if load not in self._known:
-            self._known[load] = tuple(v[self.main] for v in self.types.mixing(load))
-        return _Growth(*(v[:, self.g] for v in self.measured), *self._known[load])
+    @property
+    def rise(self) -> Tensor:
+        """How much more of the typical gene a type shows than the average droplet [types]: a few genes that make up much of its RNA do not count."""
+        rise, n = torch.exp((self.typical.offset + self.typical.rest).double() * STEP), self.types.n[self.main]
+        return rise * n.sum() / (rise @ n)
 
-    def _more(self, i: Tensor, foreign: Tensor) -> Tensor:
-        """RNA of other cells in droplets of the types ``i`` [B], relative to the reference [B, 1]."""
-        return (self.types.depth[self.main][i] * self.foreign[foreign] / self.bulk_depth)[:, None]
+    def _anew(self, state: _State) -> _State:
+        """A state for other genes than those it was fitted to."""
+        G = len(self.reference[self.g])
+        return state._replace(deviation=torch.zeros((G, 2 * self.levels.L), device=self.types.device), drift=torch.zeros(G, device=self.types.device), seats=torch.ones_like(state.seats))
 
-    def _tables(self, load: float, model: dict) -> _Tables:
-        depth = self.types.depth[self.main]
-        every, foreign = torch.arange(len(depth), device=depth.device), torch.as_tensor(model["foreign"], device=depth.device)
-        times = {"": None, "within": torch.ones_like(depth), "everywhere": depth / self.bulk_depth}[model["grows"]]
-        return self.levels.tables(self.rates, model["stray"], self._follow(load), self._more(every, foreign), self.vague[self.g], times)
+    def _without(self, first: "_Search | None") -> None:
+        """The best explanation without soup (``none``), and with it what is typical of the genes that all types make alike."""
+        levels, depth, rate = self.levels, self.types.depth[self.main], self.rates[0]
+        flat = lambda n, sum_=1.0: torch.full((n,), sum_ / n, dtype=F64, device=depth.device)
+        if first is None:
+            self.typical = _Alike(torch.round(torch.log(depth / self.bulk_depth) / STEP).long(), 0 * depth, flat(len(ALIKE)), _bell(levels.eta.double(), 0.5))
+            state = levels.begin(levels.law(_bell(levels.eta + 4.0, 1.5)), self._follow(0.0, 0.0)[1], len(self.best_genes))
+            none = dict(stray=(STRAY[2], LOOSE[0], MISFILED[1]), kappa=0.0, foreign=[0] * len(self.main), state=state)
+        else:
+            self.typical, none = first.typical, first.none | dict(state=self._anew(first.none["state"]))
+        self.alike = levels.alike(rate, self.typical)[0]
+        for wide in (True, False)[first is not None:]:
+            none, = self._by_type(self._fit([none | dict(state=none["state"]._replace(others=flat(SORTS, 0.75)))], 8, [0.0]), [0.0], wide)
+            before = -math.inf
+            while True:                                                        # what is typical of genes is learned along
+                none, = self._fit([none], ROUNDS, [0.0])
+                if not self._score(none) > before + 1:
+                    break
+                before, self.typical = self._score(none), levels.alike(rate, self.typical, none["other"][0], self.types.Y[self.main], torch.log(depth / self.bulk_depth))[1]
+                self.alike = levels.alike(rate, self.typical)[0]
+            self.none = none = self._loosened(none, 0.0)
 
-    def _fit(self, model: dict, rounds: int, load: float, state: _State | Tensor, learn: bool = True) -> dict:
-        return model | self.levels.fit(self.rates[0], self._tables(load, model), self.kind[:, self.g], self.spectra, rounds, state, learn)
+    def _follow(self, load: float, kappa: float) -> tuple[Tensor, ...]:
+        """How genes follow depth if droplets hold ``load`` soup molecules, and ``kappa`` of the depth's variance is capture efficiency."""
+        if (load, kappa) not in self._known:
+            self._known[load, kappa] = tuple(v[self.main] for v in self.types.mixing(load, kappa))
+        return self._known[load, kappa]
 
-    def _settled(self, model: dict, load: float, state: _State, learn: bool = True) -> dict:
-        """An explanation once more rounds of fitting add nothing."""
-        before = -math.inf
-        while True:
-            fit = self._fit(model, LAST, load, state, learn)
-            if fit["score"] <= before + 1:
-                return fit
-            before, state = fit["score"], fit["state"]
+    def _more(self, i: Tensor, foreign: np.ndarray, all_: np.ndarray) -> tuple[Tensor, Tensor]:
+        """RNA of other cells in droplets of the types ``i`` [B] that hold the share ``foreign`` [V, B] of it, relative to the reference [V, B, G]: molecules swapped in, as ``all_`` types' shares [V, types] tell, and what second and misfiled cells bring, which has the profile of the cells."""
+        share, (swapped, others) = self.foreign[torch.as_tensor(foreign, device=i.device)], self.foreign_rna
+        amount, brought = self.types.depth[self.main][i] * share, torch.stack([_beyond(one, v) for one, v in zip(all_.tolist(), share)])
+        return (amount * (1 - brought))[..., None] * swapped, (amount * brought)[..., None] * others[i]
 
-    @staticmethod
-    def _score(model: dict) -> float:
-        """Log likelihood and log prior."""
-        return model["score"] + float(_shares_law(model["foreign"]))
+    def _given(self, models: list[dict], loads: list[float]) -> _Given:
+        """What these explanations expect, all with soup or all without; and the levels at which all of them are looked at."""
+        side = lambda parts: tuple(torch.stack(v) for v in zip(*parts))
+        state, foreign, soup = _State(*side(model["state"] for model in models)), np.array([model["foreign"] for model in models]), loads[0] > 0
+        asked = self.levels.asked(state.load, (self.shift if soup else self.cells)[self.g], soup, state.seats, torch.tensor([model["stray"][1] == LOOSE[-1] for model in models], device=state.load.device))
+        stray = torch.tensor([model["stray"] for model in models], dtype=torch.float32, device=asked.at.device).T[..., None, None, None]
+        return _Given(asked, tuple(stray), tuple(v[:, None] for v in side(self.levels.blurs(model["stray"], asked) for model in models)), side(self._follow(load, model["kappa"]) for model, load in zip(models, loads)),
+                      self._more(torch.arange(len(self.main), device=asked.at.device), foreign, foreign), self.rise * torch.exp(state.lift), state)
 
-    def _by_type(self, model: dict, load: float, wide: bool = False, curves: bool = False) -> dict | np.ndarray:
-        """The share of other cells' RNA, a few types at a time, the others held: small steps from where it is, or (``wide``) first any share.
+    def _tables(self, given: _Given, of: Tensor | slice = slice(None), rates: tuple | None = None) -> _Tables:
+        """What these explanations expect every type to show, or these types."""
+        growth = _Growth(*(v[of] for v in self.follow), *(v[:, of] for v in given.mixed))
+        return self.levels.tables(rates or self.rates, given.stray, given.blur, growth, given.more, self.vague[self.g], given.state.pace[:, of], given.state.spread[:, of], given.asked, given.rise[..., of])
 
-        Returns the model, or (``curves``) without changing it what every type says about every share: log likelihood [types, FOREIGN].
+    def _abreast(self, work: Callable, models: list[dict], loads: list[float], size: int) -> list:
+        """What ``work`` makes of these explanations, done at once for ``size`` of them if their levels are of the same sorts."""
+        done, sorts = [None] * len(models), {}
+        for v, model in enumerate(models):
+            sorts.setdefault(len(model["state"].load), []).append(v)
+        for group in (same[i:i + size] for same in sorts.values() for i in range(0, len(same), size)):
+            for v, one in zip(group, work([models[v] for v in group], [loads[v] for v in group])):
+                done[v] = one
+        return done
+
+    def _fit(self, models: list[dict], rounds: int, loads: list[float], learn: bool = True) -> list[dict]:
+        """These explanations fitted, each from its ``state`` on, and the ``total`` of soup molecules in an average droplet that they come to."""
+        def work(models: list[dict], loads: list[float]) -> list[dict]:
+            given = self._given(models, loads)
+            found, asked = self.levels.fit(self.rates[0], self._tables(given), self.kind[:, self.g], rounds, given.state, self.alike, learn, rate_basis=self.rate_basis), given.asked
+            total, score, state = self._total(asked, found), found.pop("score").tolist(), found.pop("state")
+            return [model | {name: value[v] for name, value in found.items()} | dict(score=score[v], total=total[v], state=_State(*(value[v] for value in state)), asked=asked._replace(soup=asked.soup[v], leak=asked.leak[v], at=asked.at[v], own=asked.own[v])) for v, model in enumerate(models)]
+
+        return self._abreast(work, models, loads, self.abreast)
+
+    def _total(self, asked: _Asked, found: dict) -> list[float]:
+        """Soup molecules in an average droplet: those that genes show which tell; and of all others as many as the typical gene has for its share of the soup's profile.  A few genes may hold most of the soup."""
+        S, alone, g = asked.held, found["alone"], self.g
+        if not S:
+            return [0.0] * len(alone)
+        count = torch.einsum("vg,vge->ve", alone * (self.kind[:, g] > 0).any(0), found["post"][..., :S].double())
+        centre, width = _middle(count.cpu().numpy(), ETA[asked.at[:, :S].cpu().numpy()])
+        usual = self.reference * torch.exp(self.shift * STEP)
+        shown, rest = (self.reference[g] * (alone * found["level"]).double()).sum(1), usual.sum() - (usual[g] * alone).sum(1)
+        return (shown.cpu().numpy() + rest.cpu().numpy() * np.exp(centre + width ** 2 / 2)[:, 0]).tolist()
+
+    def _settled(self, models: list[dict], loads: list[float], learn: bool = True, before: list[float] | None = None) -> list[dict]:
+        """Explanations once more rounds of fitting add nothing to what they had ``before``."""
+        models, before, left = [*models], before or [-math.inf] * len(models), [*range(len(models))]
+        while left:
+            fits, once = self._fit([models[v] for v in left], ROUNDS, [loads[v] for v in left], learn), []
+            for v, fit in zip(left, fits):
+                once += [v] * (fit["score"] > before[v] + 0.5)
+                if fit["score"] > before[v]:
+                    models[v], before[v] = fit, fit["score"]
+            left = once
+        return models
+
+    def _score(self, model: dict) -> float:
+        """Log likelihood and log prior.  No droplet holds more soup than molecules, so there is no more of it than the shallowest type is deep."""
+        return model["score"] + float(_shares_law(model["foreign"])) - 1e4 * max(math.log(max(model["total"], 1e-9) / self.shallowest), 0.0)
+
+    def _by_type(self, models: list[dict], loads: list[float], wide: bool = False, curves: bool = False) -> list[dict] | list[np.ndarray]:
+        """The share of other cells' RNA in every explanation, a few types at a time, the others held: small steps from where it is, or (``wide``) first any share.
+
+        Returns the explanations, or (``curves``) without changing them what every type says about every share: log likelihood [types, FOREIGN].
         """
-        levels, kind, state, K = self.levels, self.kind[:, self.g], model["state"], len(FOREIGN)
-        shares, silent, own, growth = np.array(model["foreign"]), state.silent.clone(), state.own.clone(), self._follow(load)
-        law, found = levels._law(state.load, state.agree, self.spectra, kind.shape[1]), []
-        parts = levels.seen(self.rates[0], self._tables(load, model), kind, silent, own, state.pace, state.spread, state.deviation)[0]
+        return self._abreast(lambda *some: self._shares(*some, wide, curves), models, loads, 1 if wide or curves else self.abreast)
 
-        def attempt(types: Tensor, variants: np.ndarray, s: Tensor, o: Tensor, rounds: int, keep: bool = False) -> tuple:
-            """How good the shares ``variants`` [types, V] are after so many rounds of fitting from one state."""
-            V = variants.shape[1]
-            of = types.repeat_interleave(V)
-            rest = parts.sum(1, keepdim=True) - parts[:, types]
-            k, s, o = kind[of], s.repeat_interleave(V, 0), o.repeat_interleave(V, 0)
-            ids = types if of.device.type == "cpu" else of
-            rates = (self.rates[0][ids], *(v[of] for v in self.rates[1:]))
-            t = levels.tables(rates, model["stray"], _Growth(*(v[of] for v in growth)), self._more(of, torch.as_tensor(variants.ravel(), device=of.device)), self.vague[self.g])
-            pace_of, spread_of = state.pace[of], state.spread[of]
-            of_k = torch.nn.functional.one_hot(k, len(levels.pieces)).to(rates[0].dtype)
-            of_k_sum = of_k.sum(1)[..., None]
-            apply, work = None, None
-            if rates[0].device.type == "cpu":
-                work = rates[0].new_empty((*k.shape, levels.J))
-                apply = _variant_block(levels, rates[0], t, k, pace_of, spread_of, state.deviation,
-                                       rest, state.nobody, state.common, V, work)
+    def _shares(self, models: list[dict], loads: list[float], wide: bool, curves: bool) -> list:
+        """The same, for all of them at once."""
+        levels, kind, V, K, given = self.levels, self.kind[:, self.g], len(models), len(FOREIGN), self._given(models, loads)
+        shares, rivals, every = np.array([model["foreign"] for model in models]), torch.stack([model["rivals"] for model in models], 1)[:, :, None], torch.arange(V, device=kind.device)[:, None]
+        state, asked, t, silent, own = given.state, given.asked, self._tables(given), given.state.silent.clone(), given.state.own.clone()
+        law, deviation = levels._law(state.load, asked, (kind > 0).any(0))[:, None], state.deviation.gather(2, (asked.at + 2 * levels.L - state.load.shape[1])[:, None].expand(-1, kind.shape[1], -1))
+        nobody, chances = state.nobody[:, None, None, None] * (kind == 0).any(0).float()[:, None] * asked.foreign, levels.chances(silent, kind)
+        says, _, pull, bend, _ = levels.seen(self.rates[0], t, t.slope, kind, own, state.pace, state.spread, deviation)
+        makes = levels.together(says, levels.heard(says, chances), says[1].sum(1, keepdim=True) - says[1], chances, nobody)[1][0].sum(0)
+        pull, bend = makes * pull, makes * bend
+
+        pieces0, K_kinds, P_pieces, J_grid = levels.pieces[0], levels.pieces.shape[0], levels.pieces.shape[1], levels.pieces.shape[2]
+
+        def attempt(types: Tensor, variants: np.ndarray, s: Tensor, o: Tensor, rounds: int) -> tuple:
+            """How good the shares ``variants`` [V, types, n] are after so many rounds of fitting from one state, and for every type the best one, its state, and what it says.  They are only compared with each other: a state that was fitted longer is always the better one."""
+            T, n = variants.shape[1:]
+            B_v, G_v = T * n, kind.shape[1]
+            row = torch.arange(T, device=types.device).repeat_interleave(n)
+            of, share = types[row], variants.reshape(V, -1)
+            k, s, o = kind[of], s[:, row], o[:, row]
+            rates_t = (None, *(v[of] for v in self.rates[1:]))
+            rate_base_t = self.rates[0][types]                                 # [T, G, J] zero-copy across n!
+            rtot_t = self.rate_basis[types]                                    # [T, G, P] zero-copy across n!
+            heard, rest, pulls, bends = levels.heard(says, levels.chances(silent, kind))[:, :, of], says[1].sum(1, keepdim=True) - says[1][:, of], pull.sum(1, keepdim=True) - pull[:, of], bend.sum(1, keepdim=True) - bend[:, of]
+            t = self._tables(given._replace(more=self._more(of, share, shares)), of, rates_t)
+            # Loop-invariant across all rounds+1 iterations: follows, where-prep, one-hot kind, and scratch buffers!
+            far_inv, pull_inv, bend_inv = levels.follows(t, t.slope, state.pace[:, of], state.spread[:, of], deviation)
+            far_E = far_inv[..., :t.level.shape[-1]]
+            left, right, w0, w1 = _read_prep(t.where, J_grid, rate_base_t.dtype)
+            one_hot_k = torch.nn.functional.one_hot(k, K_kinds).to(rate_base_t.dtype)
+            flat_idx = (torch.arange(V, device=types.device)[:, None, None] * (B_v * K_kinds)
+                        + torch.arange(B_v, device=types.device)[None, :, None] * K_kinds
+                        + k[None]).reshape(-1)
+            scan = rate_base_t.new_empty((V, B_v, G_v, J_grid))
+            lo = rate_base_t.new_empty(t.where.shape)
+            hi = rate_base_t.new_empty(t.where.shape)
             for it in range(rounds + 1):
-                if apply is not None:
-                    basis = torch.einsum("bkp,kpj->bkj", o, levels.pieces)
-                    mine, made_prob, norm2d, seen = apply(s, basis, keep and it == rounds)
-                else:
-                    mine, made_prob, norm2d, seen = levels.seen_together_contracted(
-                        rates[0], t, k, s, o, pace_of, spread_of, state.deviation, rest, state.nobody, state.common, V, keep=(keep and it == rounds)
-                    )
+                basis_j = torch.matmul(o, pieces0).reshape(-1, J_grid)
+                torch.index_select(basis_j, 0, flat_idx, out=scan.view(-1, J_grid))
+                scan.view(V, T, n, G_v, J_grid).mul_(rate_base_t[None, :, None, :, :]).cumsum_(-1)
+                from_val = levels._strayed(_read_prepared(scan, left, right, w0, w1, lo, hi), t.blur, t.asked.S).clamp(min=1e-30)
+                mine = torch.stack([torch.log(from_val) + far_E, t.level])
+                seen, pairs, *_ = levels.together(mine, heard, rest, levels.chances(s, k), nobody)
+                makes = pairs[0].sum(0)
+                pull_, bend_ = makes * pull_inv, makes * bend_inv
+                seen = levels.deviates(seen, pulls + pull_, bends + bend_, state.common[:, None, None, None], deviation[:, None])[0]
+                both, other = levels.either(torch.logsumexp(law + seen, 3), rivals, state.others)
                 if it < rounds:
-                    made = (made_prob * torch.softmax(law + seen, -1)).sum(-1)
-                    s, o = levels.update(o, levels.count(rates[0], None, made, k, norm=norm2d, of=of_k, of_sum=of_k_sum, work=work))
-            fits = torch.logsumexp(law + seen, -1).double().sum(-1).reshape(-1, V).cpu().numpy()
-            prior = np.stack([_shares_law(shares, i)[v] for i, v in zip(types.tolist(), variants)])
-            best = np.arange(len(fits)) * V + np.argmax(fits + prior, 1)
-            at = torch.as_tensor(best, device=of.device)
-            return fits, variants.ravel()[best], s[at], o[at], (mine[:, at] if keep and mine is not None else None)
+                    pairs = (pairs * (torch.softmax(law + seen, 3) * (1 - other.sum(0)).clamp(min=0).to(seen.dtype)[..., None])).sum(-1)
+                    own_bg = torch.index_select(o.reshape(-1, P_pieces), 0, flat_idx).view(V, T, n, G_v, P_pieces)
+                    norm_bg = (rtot_t[None, :, None, :, :] * own_bg).sum(-1).clamp(min=1e-30).view(V, B_v, G_v)
+                    w_sp = (pairs[0].sum(0) / norm_bg).view(V, T, n, G_v)
+                    times_c = torch.matmul((w_sp[..., None] * one_hot_k.view(T, n, G_v, K_kinds)[None]).transpose(3, 4), rtot_t[None, :, None, :, :]).reshape(V, B_v, K_kinds, P_pieces)
+                    s, o = levels.silence(pairs, one_hot_k), levels.update(o, times_c)
+            fits = both.sum(2).view(V, T, n).cpu().numpy()
+            prior = np.stack([[_shares_law(now, i, v) for i, v in zip(types.tolist(), one)] for now, one in zip(shares.tolist(), variants)])
+            at = np.argmax(fits + prior, 2) + n * np.arange(T)
+            best = torch.as_tensor(at, device=of.device)
+            return fits, fits + prior, np.take_along_axis(share, at, 1), s[every, best], o[every, best], mine[:, every, best], pull_[every, best], bend_[every, best]
 
-        for types in torch.arange(len(shares), device=kind.device).split(1 if curves else TOGETHER):
-            i, s, o = types.cpu().numpy(), silent[types], own[types]
-            open_ = torch.full_like(s, 0.5), 0.5 * o + 0.5 / o.shape[2]
-            if curves:
-                found.append(attempt(types, np.arange(K)[None], *open_, 8, False)[0][0])
+        found = []
+        for types in torch.arange(len(self.main), device=kind.device).split(1 if curves else TOGETHER):
+            i, s, o = types.cpu().numpy(), silent[:, types], own[:, types]
+            open_ = torch.full_like(s, 0.5), 0.5 * o + 0.5 / o.shape[3]        # neither for silence nor against it: a type that is thought to make all genes would never find out that it makes none
+            if curves:                                                         # every other share, and those next to the likeliest
+                at = np.unique(np.r_[0:K:2 * FINER, (shares[0, i[0]] + FINER * np.arange(-1, 2)).clip(0, K - 1)])
+                found.append(np.interp(np.arange(K), at, attempt(types, at[None, None], *open_, 5)[0][0, 0]))
                 continue
             if wide:
-                _, share, s_, o_, _ = attempt(types, np.tile(sorted({*COARSE, *shares.tolist()}), (len(i), 1)), *open_, 5, False)
-                moved = torch.as_tensor(share != shares[i], device=types.device)[:, None]
-                shares[i], s, o = share, torch.where(moved, s_, s), torch.where(moved[..., None], o_, o)
-            near = np.clip(shares[i][:, None] + np.array([[0, -1, 1]]), 0, K - 1)
-            _, shares[i], silent[types], own[types], parts[:, types] = attempt(types, near, s, o, 3, True)
-        return np.stack(found) if curves else model | dict(foreign=shares.tolist(), state=state._replace(silent=silent, own=own))
+                _, _, share, s_, o_, *_ = attempt(types, np.concatenate([np.tile(COARSE, (V, len(i), 1)), shares[:, i, None]], 2), *open_, 5)
+                moved = torch.as_tensor(share != shares[:, i], device=types.device)[..., None, None]
+                shares[:, i], s, o = share, torch.where(moved, s_, s), torch.where(moved, o_, o)
+            near = np.clip(shares[:, i, None] + FINER * np.array([0, -1, 1]), 0, K - 1)
+            _, good, _, silent[:, types], own[:, types], says[:, :, types], pull[:, types], bend[:, types] = attempt(types, near, s, o, 3)
+            shares[:, i] = _peak(near, good)
+        return [np.stack(found)] if curves else [model | dict(foreign=shares[v].tolist(), state=model["state"]._replace(silent=silent[v], own=own[v])) for v, model in enumerate(models)]
 
-    def _load(self, model: dict) -> float:
-        return float((self.reference[self.g] * (model["post"] @ torch.exp(self.levels.eta)).double()).sum() / self.share[self.g].sum())
+    def _loosened(self, best: dict, load: float) -> dict:
+        """The best of this explanation and those whose leaks, or misfiled cells, stray a little less or more."""
+        (first, leak, mixed), two = best["stray"], load == 0 and len(best["state"].load) > self.levels.L
+        near = lambda grid, now: [far for far in grid[max(int(np.abs(np.array(grid) - now).argmin()) - 1, 0):][:3] if far != now]
+        other = [(first, far, mixed) for far in near(LOOSE, leak)] + [(first, leak, far) for far in near(MISFILED, mixed)] + [(far, leak, mixed) for far in near(LOOSE, first)] * two
+        return max([best, *self._fit([best | dict(stray=stray) for stray in other], 5, [load] * len(other))], key=self._score)
 
-    def _settle(self, model: dict, wide: bool = False, hold: bool = False) -> dict:
+    def _settle(self, models: list[dict], wide: bool = False, hold: bool = False) -> list[dict]:
         """Everything but the load, and unless it is held the load."""
-        load = self._load(model)
-        model = self._by_type(model, load, wide)
-        model = self._fit(model, 6, load, model["state"], learn=not hold)
-        return model if hold else self._fit(model, 4, self._load(model), model["state"])
+        return self._after(self._by_type(models, [model["total"] for model in models], wide), hold)
 
-    def _held(self, model: dict, H: Tensor, load: float) -> dict:
-        """This explanation with another amount of soup, all else fitted anew."""
-        return self._settle(self._fit(model, 8, load, H, learn=False), True, True)
+    def _after(self, models: list[dict], hold: bool = False) -> list[dict]:
+        """Explanations fitted once the types' shares of other cells' RNA have changed."""
+        models = self._fit(models, 6, [model["total"] for model in models], learn=not hold)
+        return models if hold else self._fit(models, 4, [model["total"] for model in models])
 
-    def start(self, empty_depth: float) -> dict:
-        """A first explanation with soup.  ``empty_depth``: molecules in an empty droplet, if known."""
-        eta, width, tried = self.levels.eta, 0.7 if self.laws is None else 0.2, []
-        for centre in [*range(-7, 0)] + [max(math.log(max(empty_depth, 1e-9) / self.bulk_depth), ETA[0])] * (empty_depth > 0):          # an empty droplet holds as much soup as one with a cell
-            H = torch.exp(-0.5 * ((eta - centre) / width) ** 2) + 1e-4 / len(eta)
-            model = self._fit(dict(stray=STRAY[2], foreign=[0] * len(self.main), grows=""), 8, self.bulk_depth * float(torch.exp(eta) @ H / H.sum()), H / H.sum(), learn=False)
-            tried.append(self._fit(model, 4, self._load(model), model["state"]))
-        while len(tried) > 1:                                                  # the better half goes on
-            tried = [self._settle(m, len(tried) <= 4) for m in sorted(tried, key=self._score)[-(len(tried) // 2):]]
-        return tried[0] | dict(load=self._load(tried[0]))
+    def _turned(self, model: dict, load: float, kappas: list[float]) -> tuple[list[dict], list[float]]:
+        """This explanation with other ``kappas``, and as much of the soup traded for swapped molecules that foreign RNA is as much as now in every type, and grows as fast with depth: only the soup's part 1 - kappa does not grow.  Where to start from, and the amounts of soup."""
+        turned, loads, (H, leak) = [], [], model["state"].load.reshape(2, -1)
+        for kappa in kappas:
+            steps = round(math.log((1.05 - model["kappa"]) / (1.05 - kappa)) / STEP)
+            shares = FOREIGN[model["foreign"]] - load * math.expm1(steps * STEP) / self.types.depth[self.main].cpu().numpy()
+            foreign = np.abs(np.log(shares.clip(min=1e-9))[:, None] - np.log(FOREIGN.clip(min=FOREIGN[1] / 2))).argmin(1).tolist()
+            turned.append(model | dict(kappa=kappa, foreign=foreign, state=model["state"]._replace(load=torch.cat([_shifted(H, steps), leak]))))
+            loads.append(load * math.exp(steps * STEP))
+        return turned, loads
+
+    def start(self) -> dict:
+        """A first explanation with soup: own RNA as it is without, but every type may lack any gene; little soup or much, that follows the capture of droplets or not; or with any share of other cells' RNA that all types hold alike: in one type alone it often helps only if the others hold it, too."""
+        state, stray = self.none["state"], (STRAY[2], *self.none["stray"][1:])
+        state = state._replace(silent=torch.full_like(state.silent, 0.5), nobody=torch.full_like(state.nobody, 0.5), seats=torch.ones_like(state.seats), others=torch.full_like(state.others, 0.75 / SORTS))
+        law = lambda centre: self.levels.law(_bell(self.levels.eta - centre, 1.0), self.none["state"].load)
+        first = [(kappa, centre, 0) for kappa in (0.0, 0.5) for centre in (-5.5, -3.0)] + [(0.0, -3.0, share) for share in range(2 * FINER, len(FOREIGN), 2 * FINER)]
+        tried = self._fit([dict(stray=stray, kappa=kappa, foreign=[share] * len(self.main), state=state._replace(load=law(centre))) for kappa, centre, share in first], 8, [self.bulk_depth * math.exp(centre) for _, centre, _ in first], learn=False)
+        tried = self._fit(tried, 4, [model["total"] for model in tried])
+        best = max(self._settle(sorted(tried, key=self._score)[-2:], True), key=self._score)
+        return best | dict(load=best["total"])
+
+    def _best_of(self, name: str, options: int, models: list[dict]) -> dict:
+        """The best of explanations that differ in one parameter, and what soup has to pay for it (``paid``): the share of all its ``options`` that the data leave open."""
+        scores = np.array([self._score(m) for m in models])
+        self.paid[name] = math.log(options) - float(np.logaddexp.reduce(scores - scores.max()))
+        return models[int(scores.argmax())]
 
     def refine(self, best: dict) -> dict:
         """The best explanation in reach of this one."""
-        best = self._fit(best, 12, best["load"], best["state"].load)
-        best = max(best, self._settle(best, True), key=self._score)
+        best = self._fit([best | dict(state=self._anew(best["state"]))], 5, [best["load"]])
+        best = max(self._after([one for wide in (False, True) for one in self._by_type(best, [best[0]["total"]], wide)]), key=self._score)
+        near = KAPPA[::2].tolist()                                             # at first any, then those next to the best
         while True:
             before = self._score(best)
-            best = max(best, self._settle(best), key=self._score)
-            load, at = self._load(best), STRAY.index(best["stray"])
-            best = max((self._fit(best | dict(stray=stray), 5, load, best["state"]) for stray in STRAY[max(at - 1, 0):at + 2]), key=self._score)
+            while True:                                                        # settled first, then compared with what is next to it
+                again, = self._settle([best])
+                done, best = self._score(again) <= self._score(best) + 1, max(best, again, key=self._score)
+                if done:
+                    break
+            load, (soup, *others) = best["total"], best["stray"]
+            strays = [best | dict(stray=(far, *others)) for far in STRAY if 0.45 < far / soup < 2.1]
+            best = self._best_of("stray", len(STRAY), self._fit(strays, 5, [load] * len(strays)))
+            best = self._loosened(best, load)
+            kappas = [best | dict(kappa=kappa) for kappa in {*near, best["kappa"]}]
+            turned, loads = self._turned(best, load, [kappa for kappa in near if kappa != best["kappa"]])
+            best = self._best_of("kappa", len(KAPPA), self._fit(kappas + turned, ROUNDS, [load] * len(kappas) + loads))
+            near = KAPPA[np.abs(KAPPA - best["kappa"]) < 0.15].tolist()
             if self._score(best) > before + 1:
                 continue
-            now, usual = best, int(np.argmin(np.abs(FOREIGN - SWAP_CENTRE)))   # nothing near is better: with half or twice the soup, or with swapped molecules in all types or in none?
-            for steps, foreign in ((-7, now["foreign"]), (7, now["foreign"])):
-                other = self._held(now | dict(foreign=foreign), _shifted(now["state"].load, steps), load * math.exp(steps * STEP))
-                best = max(best, self._settle(other), key=self._score)
-            if self._score(best) <= before + 1:
+            (H, leak), steps = best["state"].load.reshape(2, -1), (-7, 7)      # nothing near is better: with half or twice the soup, all else fitted anew?
+            loads = [load * math.exp(step * STEP) for step in steps]
+            held = [best | dict(state=self.levels.begin(torch.cat([_shifted(H, step), leak]), self._follow(there, best["kappa"])[1], len(self.best_genes))._replace(seats=best["state"].seats)) for step, there in zip(steps, loads)]
+            held = self._settle(self._fit(held, 8, loads, learn=False), True, True)
+            lost = [max(self._score(best) - self._score(model), 0.01) for model in held]                  # as in a normal law, whose width is what the data leave open of all amounts
+            self.paid["amount"] = max(math.log(-float(self.levels.eta[0]) / (7 * STEP * math.sqrt(math.pi) / 2 * sum(v ** -0.5 for v in lost))), 0.0)
+            turned = self._fit(*(lambda models, loads: (models, 5, loads))(*self._turned(best, load, [kappa for kappa in KAPPA[::2].tolist() if abs(kappa - best["kappa"]) > 0.15])))
+            again = self._fit([best | dict(state=best["state"]._replace(seats=torch.ones_like(best["state"].seats)))], ROUNDS, [load])          # or with soup where none was looked for?
+            best = max([best, *self._settle(again + held + sorted(turned, key=self._score)[-2:])], key=self._score)
+            if not self._score(best) > before + 1:
                 return best
+
+    def _ended(self, tried: list[dict], soup: bool, worth: Callable[[dict], float]) -> dict:
+        """The best of the explanations ``tried``, once settling it and other ``stray`` add nothing."""
+        load = lambda model: model["total"] if soup else 0.0
+        best = sorted(self._settled(tried, [load(model) for model in tried]), key=worth)[-2:]
+        best = max(best + self._settle(best), key=worth)
+        while True:
+            before = self._score(best)
+            best = self._loosened(max(best, *self._settle([best]), key=self._score), load(best))
+            if not self._score(best) > before + 1:
+                return self._settled([best], [load(best)], before=[best["score"]])[0]
 
     def claims(self, best: dict) -> list[dict]:
         """The explanations that have to be believed, soup or none, each with its ``chance`` and with what every type says about its foreign share if it is true (``curves``).
 
-        A level that all types have in common is soup only if it does not grow with depth.  The alternatives are a level that
-        grows, from type to type and within types or within types only, and none at all.  Soup pays for its parameters, each
-        half the log of the number of genes (BIC): amount and swapped share, and what is known of its profile, which is the
-        share of every reading of the empty droplets, or without them the width of its law.  Own RNA that looks just like the
-        empty droplets is unlikely (one in twenty).
+        Every explanation pays for its parameters what they cost (``paid``): for a first sort of levels how far they stray
+        and their amount, twice, once for the width of their law; and soup for how it grows.  Each is tried with the RNA of other
+        cells that the other found in the types, too.
         """
-        cost = 0.5 * (3 if self.laws is None else 1 + len(self.laws)) * math.log(max(self.informative, 2))
-        nothing = torch.full((self.levels.E,), 1e-12, device=self.types.device)
-        nothing[0] = 1.0
-        zeros_f = [0] * len(self.main)
-
-        def _eval_cand(cand_in: dict) -> tuple[dict, float, np.ndarray, list[dict]]:
-            c_load = self._load(cand_in)
-            c_shares = cand_in["score"] - self._score(cand_in)
-            c_fit = self._fit(cand_in, LAST, c_load, cand_in["state"])
-            c_grown = [self._settled(c_fit | dict(grows=grows), 0.0, c_fit["state"]) for grows in ("everywhere", "within")]
-            f_list = [zeros_f] if c_fit["foreign"] == zeros_f else [zeros_f, c_fit["foreign"]]
-            c_abs = [self._settled(c_fit | dict(foreign=f), 0.0, c_fit["state"]._replace(load=nothing), learn=False) for f in f_list]
-            g_sc = float(np.logaddexp(*(m["score"] for m in c_grown))) - c_shares
-            a_sc = float(c_abs[0]["score"]) if len(c_abs) == 1 else float(np.logaddexp(c_abs[0]["score"], c_abs[1]["score"] - c_shares))
-            c_gain = c_fit["score"] - c_shares - np.array([a_sc + cost, g_sc + cost if self.laws is None else g_sc - math.log(19)])
-            return c_fit, c_load, c_gain, c_abs
-
-        best, load, gain, absent = _eval_cand(best)
-        if best["foreign"] != zeros_f:
-            # Also evaluate pure-soup (zero-swap) hypothesis freshly from a clean prior so basal expression
-            # misattributed to foreign cannot suppress genuine soup evidence against grown.
-            fresh_load = torch.full((self.levels.E,), 1.0 / self.levels.E, device=self.types.device)
-            b0_init = self._fit(dict(foreign=zeros_f, stray=best["stray"], grows=""), LAST, 0.0, fresh_load)
-            b0, l0, g0, a0 = _eval_cand(b0_init)
-            if float(np.min(g0)) > float(np.min(gain)):
-                best, load, gain, absent = b0, l0, g0, a0
-        chance = _claim(-float(np.logaddexp(*-gain)))
-        found = [best | dict(load=load, chance=chance), max(absent, key=lambda m: m["score"]) | dict(load=0.0, chance=1 - chance)]
-        return [m | dict(gain=gain.tolist(), curves=self._by_type(m, m["load"], curves=True)) for m in found if m["chance"] > 1e-3]
+        sort = self.paid["stray"] + 2 * self.paid["amount"]
+        cost = sum(self.paid.values()) - self.paid["stray"] - self.paid["amount"]
+        worth = lambda model: self._score(model) - sort * (len(model["state"].load) > self.levels.L)
+        shares = {(tuple(model["foreign"]), model["stray"][2]) for model in (self.none, best)}
+        given = lambda model, law: [model | dict(foreign=list(foreign), stray=(*model["stray"][:2], mixed), state=model["state"]._replace(load=law)) for foreign, mixed in shares]
+        best = self._ended(given(best, best["state"].load), True, worth)
+        soup, leak = best["state"].load.reshape(2, -1)
+        bare = leak + soup.sum() * (torch.arange(len(leak), device=leak.device) == 0)
+        rivals = (self.none, self.none["state"].load), (best, bare / bare.sum()), (best, best["state"].load)          # as without soup; as with it, but where there was soup there is nothing; and all as with it, but what looks like soup is in proportion to depth
+        none = self._ended([tried for model, law in rivals for tried in given(model, law)], False, worth)
+        gain = worth(best) - worth(none) - cost + min(self.counted, 0.0)          # soup is molecules; without it the values may be anything
+        chance = _claim(gain + (PROOF if self.empties else -PROOF), best["each"] - none["each"])          # soup has to be proved; but where empty droplets hold some it has to be disproved: the others were filled from the same drop
+        found = [best | dict(load=best["total"], chance=chance), none | dict(load=0.0, chance=1 - chance)]
+        return [m | dict(gain=gain, curves=self._by_type([m], [m["load"]], curves=True)[0]) for m in found if m["chance"] > 1e-3]
 
     def finish(self, best: dict) -> dict:
-        """This explanation for all genes."""
+        """This explanation for all genes: the ``level`` of their soup, and what else it takes to clean droplets."""
+        self.kind = self.kinds
         self._use(slice(None))
-        deviation = torch.zeros((self.types.G, self.levels.E), device=self.types.device)
-        deviation[self.best_genes] = best["state"].deviation
-        found = self._fit(best, 10, best["load"], best["state"]._replace(deviation=deviation), learn=False)
-        self.rates = self.spectra = None
-        found |= dict(reference=self.reference, level=self.reference * (found["post"] @ torch.exp(self.levels.eta)).double(), pace=found["state"].pace / self._known[best["load"]][1])
-        if best["load"] > 0:
-            return found
-        none = torch.zeros_like(found["post"])                                 # without soup every gene that is seen is made by somebody
-        none[:, 0] = 1.0
-        return found | dict(post=none, level=torch.zeros_like(found["level"]), nobody=torch.zeros_like(found["nobody"]))
+        state = self._anew(best["state"])._replace(seats=best["state"].seats)
+        state.deviation[self.best_genes], state.drift[self.best_genes] = best["state"].deviation, best["state"].drift
+        self.alike = self.levels.alike(self.rates[0], self.typical)[0]
+        found, = self._fit([best | dict(state=state)], ROUNDS, [best["load"]], learn=False)
+        asked, post, S = found["asked"], found["post"], found["asked"].held
+        if S:
+            given = self._given([found], [best["load"]])
+            soup, alone, law, leaks = asked.soup[:, :S], found["alone"].float()[:, None], self.levels._law(given.state.load, given.asked)[0], post[:, S + 1:].sum(1)
+            says = (torch.log(v[:, :S].sum(1).clamp(min=1e-30)) - torch.log(v[:, S].clamp(min=1e-30)) for v in (post, torch.exp(law)))
+            says = torch.logaddexp(torch.log(leaks), torch.log1p(-leaks.clamp(max=1 - 1e-6)) + next(says) - next(says))          # how much better a gene is explained if it has soup; what leaks may have some or none
+            held = _held_share(says[(self.kind > 0).any(0)])
+            hidden = law[:, :S]                                                # where every type has RNA of its own the soup is what the other genes say, as far as it lies below what every type shows
+            for rate in self.rates[0]:
+                above = torch.cumsum(rate, 1)
+                hidden = hidden + torch.log((_read(above, (self.levels.last - torch.log(soup)) / STEP) / above[:, -1:]).clamp(min=1e-30))
+            hidden, grows = torch.softmax(hidden, 1), self.levels.grows(self._tables(given), given.state)[0]
+            hidden = hidden * torch.sigmoid(math.log(held / (1 - held)) + torch.log((hidden * torch.exp((grows[:, :S] - grows[:, S:S + 1]).clamp(max=50))).sum(1).clamp(min=1e-30)))[:, None]          # and as far as its growth allows
+            under, post = (hidden * soup).sum(1), alone * post
+            post[:, :S] += (1 - alone) * hidden
+            post[:, S] = (1 - post[:, :S].sum(1) - post[:, S + 1:].sum(1)).clamp(min=0)
+            level = (post[:, :S] * soup).sum(1) + post[:, S + 1:].sum(1) * under
+            asked, post = asked.nearest(post)
+        else:                                                                  # every gene that is seen is made by somebody
+            asked, post, under = asked._replace(soup=asked.soup[:, asked.S:][:, :1], leak=asked.leak[:, asked.S:][:, :1], S=0), torch.ones_like(post[:, :1]), torch.zeros_like(post[:, 0])
+            level = under
+        self.rates = None
+        return found | dict(levels=self.levels, reference=self.reference, average=self.bulk_depth, asked=asked, post=post, under=under, level=self.reference * level.double(), soup=float((self.reference * level.double()).sum()), pace=found["state"].pace / self._known[best["load"], best["kappa"]][1])
 
 
-def _fit_sample(blocks: Blocks, lineage: Tensor, state: Tensor, weight: Tensor, depth: Tensor, theta: Tensor, empties: Tensor | None) -> dict:
-    """Everything that is known about the foreign RNA of one sample.  blocks: (droplet, gene, molecules)."""
+def _fit_sample(blocks: Blocks, lineage: Tensor, state: Tensor, weight: Tensor, depth: Tensor, theta: Tensor, empties: Tensor | None, counted: float = math.inf) -> dict:
+    """Everything that is known about the foreign RNA of one sample.  blocks: (droplet, gene, molecules); ``counted``: evidence that these are counts of molecules."""
     dev, G, M = depth.device, len(theta), int(lineage.max()) + 1
     floor = torch.stack([weight[lineage == c].max() for c in range(M)])
     weight = weight / torch.where(_added((M,), lineage, weight) >= 1, torch.ones_like(floor), floor)[lineage]          # a type of doublet-like droplets only is still a type
-    types = _Types(blocks, lineage, weight, depth, M, theta)
-    main = [int(c) for c in torch.argsort(-types.n)[:MAIN_TYPES] if types.n[c] >= ENOUGH]
+    S = int(state.max()) + 1
+    parent, count = torch.zeros(S, dtype=torch.long, device=dev).index_put_((state,), lineage), torch.zeros(S * G, dtype=F64, device=dev)          # every state lies in one type
+    for row, gene, x in blocks():
+        count += _added((S * G,), state[row] * G + gene, weight[row] * x)
+    count, n = count.view(S, G), _added((S,), state, weight)
+    if int((_added((M,), parent, n) >= ENOUGH).sum()) > MAIN_TYPES:
+        parent = _joined(_added((M, G), parent, count), _added((M,), parent, n), MAIN_TYPES)[parent]
+        lineage = parent[state]
+    part = torch.unique(_parts(count, n, parent)[state], return_inverse=True)[1]
+    types = _Types(blocks, lineage, part, weight, depth, M, theta)
+    main = [int(c) for c in torch.argsort(-types.n) if types.many[c] >= ENOUGH]
     if not main:
-        warnings.warn(f"A sample of {len(depth)} droplets holds no cell type with {ENOUGH} of them: its ambient RNA is judged on the largest type alone and may be missed.", UserWarning, stacklevel=4)
-        main = [int(types.n.argmax())]
+        warnings.warn(f"A sample of {len(depth)} droplets holds no cell type whose RNA lies in {ENOUGH} of them: its ambient RNA is judged on the largest type alone and may be missed.", UserWarning, stacklevel=4)
+        main = [int(types.Y.sum(1).argmax())]
     bulk = types.Y.sum(0) + 1e-3 / G
     bulk = bulk / bulk.sum()
-    share, readings, empty_depth = bulk, None, 0.0
-    if empties is not None:
-        empty_depth = float(empties[0, 2].max())
-        readings = [_soup_profile(counts, squares, bulk) for counts, squares, _ in empties]
-        share = sum(share for share, _ in readings) / len(readings)
+    share = bulk if empties is None else _soup_profile(*empties, bulk)
 
-    def explain(types: _Types, genes: int, first: dict | None) -> tuple[dict, list[dict]]:
-        """Foreign RNA in these types, and which droplets hold a second lineage: all explanations that have to be believed; ``first``: one to start from."""
+    def explain(types: _Types, genes: int, before: tuple[_Search, dict] | None) -> tuple[tuple[_Search, dict], list[dict]]:
+        """Foreign RNA in these types, and which droplets hold a second lineage: all explanations that have to be believed; ``before``: an earlier search and what it found, to start from."""
         depth_ = float((types.n[main] * types.depth[main]).sum() / types.n[main].sum())
         top, made_out = _makers(types, main)[0] * (len(main) > 1), share * depth_ * (empties is not None)          # a droplet of nothing but soup shows what cells that are not in the sample make
         witness = lambda rate: _kind(rate, top, made_out)
-        outside = _makers(types, main)[1] <= math.exp(-WITNESS) * share * (empties is not None)  # only the soup clearly holds the gene: it is from cells that were not given
-        search = _Search(types, main, torch.stack([witness(types.rate[c]) for c in main]), bulk, depth_, readings, share, outside, genes)
+        outside = _makers(types, main)[1] < math.exp(-WITNESS) * share * (empties is not None)  # only the soup clearly holds the gene: it is from cells that were not given
+        kinds = torch.stack([witness(types.rate[c]) for c in main])
+        nearest = torch.as_tensor(_alikeness(types.rate / types.depth.clamp(min=1e-300)[:, None])[:, main].argmax(1), device=dev)
+        own = torch.where(kinds == 1, kinds, torch.zeros_like(kinds))          # RNA that another type of the sample makes proves soup.  What only the empties hold may be the cells' own, as the cytoplasm of nuclei: it is asked if there is no other type
+        search = _Search(types, main, kinds, own if bool(own.any()) else kinds, bulk, depth_, share, outside, genes, empties is not None and bool(empties[1].any()), counted, before and before[0])
         by_type = lambda values, other: torch.full((M,), other, dtype=F64, device=dev).index_put((torch.as_tensor(main, device=dev),), torch.as_tensor(values, dtype=F64, device=dev))
-        if first is None:
-            first = search.start(empty_depth)
+        if before is None:
+            first = search.start()
+            before = search, first
             found = [first | dict(chance=1.0, curves=np.log(np.eye(len(FOREIGN))[first["foreign"]] + 1e-300))]
         else:
-            found = search.claims(search.refine(first))
+            found = search.claims(search.refine(before[1]))
         fits = []
         for fit in map(search.finish, found):
-            shares, usual, evidence = _swapped_shares(fit["curves"], fit["load"] / types.depth[main].cpu().numpy(), 0.0 if fit["load"] > 0 else PROOF)
-            fit |= dict(swapped=usual, swap=evidence, exchange=by_type(shares, usual)[:, None] * search.profile,          # [types, genes]: molecules swapped in per molecule of a droplet
-                        levels=search.levels, vague=search.vague, witness=witness, pace=by_type(fit["pace"], 1.0), spread=by_type(fit["state"].spread, float(fit["state"].spread.median())))
-            silent, own = _judge_all(types, fit)
+            shares, usual = _swapped_shares(fit["curves"], fit["load"] / types.depth[main].cpu().numpy())
+            fit |= dict(swapped=usual, exchange=by_type(shares, usual)[:, None] * search.swapped,          # [types, genes]: molecules swapped in per molecule of a droplet
+                        vague=search.vague, witness=witness, rise=(search.rise * torch.exp(fit["state"].lift) / types.depth[main])[:, nearest], pace=by_type(fit["pace"], 1.0), spread=by_type(fit["state"].spread, float(fit["state"].spread.median())))
+            expected = fit["quiet"][nearest]
+            expected[main] = fit["expected"]
+            unmade, silent, own = _judge_all(types, fit, expected)
             rest = (1 - silent) * own                                          # what every type shows besides foreign RNA
-            second, molecules, amount = _second_lineages(blocks, types, main, depth, fit["level"], fit["exchange"], silent, rest)
-            fits.append(fit | dict(silent=silent, second=second, molecules=molecules, amount=amount, profile=rest[main] / types.depth[main][:, None]))
-        return first, fits
+            second, molecules, amount = _second_lineages(blocks, types, main, depth, fit["level"], fit["exchange"], silent, rest, types.expected(fit["load"], fit["kappa"]))
+            fits.append(fit | dict(unmade=unmade, silent=silent, makes=own / types.depth.clamp(min=1e-12)[:, None], second=second, molecules=molecules, amount=amount, profile=rest[main] / types.depth[main][:, None]))
+        return before, fits
 
     average = lambda name: sum(fit["chance"] * fit[name] for fit in fits) / sum(fit["chance"] for fit in fits)
-    first, fits = explain(types, ROUGH_GENES, None)
-    first, fits = explain(_Types(blocks, lineage, (weight * (1 - average("second"))).clamp(min=1e-6), depth, M, theta), SEARCH_GENES, first)          # droplets that hold two lineages are set aside
+    before, fits = explain(types, ROUGH_GENES, None)
+    before, fits = explain(_Types(blocks, lineage, part, (weight * (1 - average("second"))).clamp(min=1e-6), depth, M, theta), SEARCH_GENES, before)          # droplets that hold two lineages are set aside
 
     # what the droplet's own state makes (states are finer than the types that agreed on the soup)
-    S = int(state.max()) + 1
-    parent = torch.zeros(S, dtype=torch.long, device=dev).index_put_((state,), lineage)                      # every state lies in one type
-    states = _Types(blocks, state, (weight * (1 - average("second"))).clamp(min=1e-6), depth, S, theta)
+    states = _Types(blocks, state, state, (weight * (1 - average("second"))).clamp(min=1e-6), depth, S, theta)
     for fit in fits:
-        fit["silent"], fit["own"] = _judge_all(states, fit, parent, fit["silent"])
+        amount = _added((S,), state, weight * types.expected(fit["load"], fit["kappa"])) / _added((S,), state, weight).clamp(min=1e-12)
+        _, fit["silent"], fit["own"] = _judge_all(states, fit, fit["unmade"][parent], parent, amount)
         fit["exchange"] = fit["exchange"][parent]
     needed = ("chance", "load", "swapped", "level", "exchange", "silent", "own", "second", "molecules", "amount", "profile")
-    return dict(fits=[{name: fit[name] for name in needed} for fit in fits], odd=states.odd, rel=states.rel, state=state, theta=theta, depth=depth, chance=sum(fit["chance"] for fit in fits if fit["load"] > 0), level=average("level"), load=average("load"), swap_share=average("swapped"),
-                soup=sum(fit["chance"] * fit["load"] * fit["amount"] for fit in fits), evidence=[*fits[0]["gain"], fits[0]["swap"]], stray=fits[0]["stray"], foreign=[float(FOREIGN[f]) for f in fits[0]["foreign"]], empty_depth=empty_depth, n_types=M)
+    return dict(fits=[{name: fit[name] for name in needed} for fit in fits], odd=states.odd, rel=states.rel, state=state, theta=theta, depth=depth, chance=sum(fit["chance"] for fit in fits if fit["load"] > 0), level=average("level"), load=average("soup"), swap_share=average("swapped"),
+                soup=sum(fit["chance"] * fit["soup"] * fit["amount"] for fit in fits), evidence=fits[0]["gain"], stray=fits[0]["stray"], foreign=[float(FOREIGN[f]) for f in fits[0]["foreign"]], n_types=M, kappa=fits[0]["kappa"])
+
+
+def _parts(count: Tensor, n: Tensor, type_of: Tensor) -> Tensor:
+    """The part of its type to which every state belongs [states], given counts [states, genes] and droplets: it is asked inside parts how genes grow with depth.  States that no more than a FEW things tell apart are one part: how much there is of all RNA that another type clearly makes, and the share of single genes in it, and in the rest.  States made by the amount of soup, or of one gene, hold about the same share of it: it would seem to grow with depth like own RNA."""
+    count, n, part = count.clone(), n.clone().clamp(min=1e-12), torch.arange(len(count), device=count.device)
+
+    def apart(a: Tensor, others: Tensor, top: Tensor) -> Tensor:
+        """How many things, effectively, tell a state from others: by what each adds to the log likelihood that they differ, without what chance does."""
+        x, y = count[a].expand(len(others), -1), count[others]
+        foreign = torch.maximum(x / n[a], y / n[others][:, None]) <= math.exp(-WITNESS) * top
+        differ = lambda *states: sum(torch.special.xlogy(z, z / z.sum(1, keepdim=True).clamp(min=1e-300)) * sign for z, sign in zip((*states, sum(states)), (1, 1, -1)))
+        tells = torch.cat([differ(x * foreign, y * foreign) + differ(x * ~foreign, y * ~foreign), differ(*(torch.stack([(z * foreign).sum(1), (z * ~foreign).sum(1)], 1) for z in (x, y))).sum(1, keepdim=True)], 1)
+        tells = (tells - 0.5).clamp(min=0)
+        return tells.sum(1) ** 2 / (tells ** 2).sum(1).clamp(min=1e-300)
+
+    rate = ((count - torch.sqrt(count)) / n[:, None]).clamp(min=0)             # one standard deviation on the safe side
+    for t in torch.unique(type_of):
+        mine = torch.nonzero(type_of == t)[:, 0]
+        top = torch.where((type_of == t)[:, None], 0.0, rate).amax(0)          # what a state of another type makes
+        things = torch.stack([apart(a, mine, top) for a in mine]).fill_diagonal_(math.inf)
+        while float(things.min()) <= FEW:
+            i, j = sorted(divmod(int(things.argmin()), len(mine)))
+            count[mine[i]] += count[mine[j]]
+            n[mine[i]] += n[mine[j]]
+            part[part == mine[j]] = mine[i].clone()
+            things[j], things[:, j] = math.inf, math.inf
+            left = torch.isfinite(things[i])
+            left[i] = False
+            things[i, left] = things[left, i] = apart(mine[i], mine[left], top)
+    return part
+
+
+def _joined(Y: Tensor, n: Tensor, most: int) -> Tensor:
+    """For every type the one it is joined to [types], given their molecules ``Y`` [types, genes] and droplets, so that at most so many have ENOUGH droplets: first those of which least is lost (Ward: Kullback-Leibler divergence from the common profile, over all droplets)."""
+    to, n = torch.arange(len(n), device=n.device), n.clone()
+    p = Y / Y.sum(1, keepdim=True).clamp(min=1e-300)
+    entropy = lambda v: -torch.special.xlogy(v, v).sum(-1)
+    left = torch.nonzero(n >= ENOUGH)[:, 0].tolist()
+
+    def lost(a: int) -> Tensor:
+        """What is lost if the type is joined to each of those that are left."""
+        both = n[a] + n[left]
+        return both * entropy((n[a] * p[a] + n[left, None] * p[left]) / both[:, None]) - n[a] * entropy(p[a]) - n[left] * entropy(p[left])
+
+    loss = torch.stack([lost(a) for a in left]).fill_diagonal_(math.inf)
+    while len(left) > most:
+        i, j = sorted(divmod(int(loss.argmin()), len(left)))
+        a, b = left[i], left.pop(j)
+        p[a], n[a], to[to == b] = (n[a] * p[a] + n[b] * p[b]) / (n[a] + n[b]), n[a] + n[b], a
+        rest = torch.arange(len(left) + 1, device=n.device) != j
+        loss = loss[rest][:, rest]
+        loss[i] = loss[:, i] = lost(a)
+        loss[i, i] = math.inf
+    return to
 
 
 def _kind(rate: Tensor, top: Tensor, outside: Tensor) -> Tensor:
@@ -1640,11 +1823,11 @@ def _kind(rate: Tensor, top: Tensor, outside: Tensor) -> Tensor:
     return torch.where(clearly(top), 1, torch.where(clearly(outside), 2, 0))
 
 
-def _judge_all(types: _Types, fit: dict, parent: Tensor | None = None, of_parent: Tensor | None = None) -> tuple[Tensor, Tensor]:
-    """For every type and gene: chance that the type does not make it and shows foreign RNA only, and the rate of its own RNA if it does.  States follow their type: ``parent`` [states], and what was found for the types."""
+def _judge_all(types: _Types, fit: dict, expected: Tensor, parent: Tensor | None = None, amount: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor]:
+    """For every type and gene: chance that the type does not make it (more than every type does), that it shows foreign RNA only, and the rate of its own RNA if it does not.  ``expected``: the first, as far as others tell.  States belong to a type (``parent``), and hold an ``amount`` of soup, relative to its average droplet."""
     levels, witness, of = fit["levels"], fit["witness"], slice(None) if parent is None else parent
-    pace, spread, flat, (with_own, together, with_swapped) = fit["pace"][of], fit["spread"][of], types.flattened(), types.mixing(fit["load"])
-    silent, own = torch.ones((types.M, types.G), dtype=F64, device=types.device), torch.zeros((types.M, types.G), dtype=F64, device=types.device)
+    pace, spread, flat, (with_own, together, with_swapped) = fit["pace"][of], fit["spread"][of], types.flattened(), types.mixing(fit["load"], fit["kappa"])
+    (unmade, silent), own = torch.ones((2, types.M, types.G), dtype=F64, device=types.device), torch.zeros((types.M, types.G), dtype=F64, device=types.device)
     foreign = types.depth[:, None] * fit["exchange"][of]
     for part in torch.split(torch.argsort(-types.n)[:int((types.n > 0).sum())], 4):
         shows = (types.Y[part] > 0) | (types.n[part][:, None] * (fit["level"] + foreign[part]) >= 0.1)
@@ -1652,12 +1835,17 @@ def _judge_all(types: _Types, fit: dict, parent: Tensor | None = None, of_parent
         rates = levels.rates(types.Y[part][:, g], types.n[part], fit["reference"][g])
         exponent, error = types.measured(part.tolist())
         growth = _Growth(exponent[:, g], error[:, g], flat[part][:, g], with_own[part], together[part], with_swapped[part])
-        t = levels.tables(rates, fit["stray"], growth, foreign[part][:, g] / fit["reference"][g], fit["vague"][g])
+        more, rise, held, usual = foreign[part][:, g] / fit["reference"][g], types.depth[part] * fit["rise"][:, of][:, part], 1.0, None
+        if parent is not None:
+            held = amount[part].float()[:, None, None]
+            shown = (amount[part][:, None] * fit["level"][g] + foreign[part][:, g] + types.depth[part][:, None] * fit["makes"][of][part][:, g]).clamp(min=1e-12)
+            usual = torch.log(shown / fit["reference"][g]).float(), levels.rates(types.Y[part][:, g], types.n[part], shown)[0]
+        t = levels.tables(rates, fit["stray"], levels.blurs(fit["stray"], fit["asked"]), growth, (more, 0 * more), fit["vague"][g], together[part] * pace[part], spread[part], fit["asked"].genes(g), rise, held)
         kind = torch.stack([witness(types.rate[c])[g] for c in part.tolist()])
-        none, other = levels.judge(rates[0], t, kind, fit["post"][g], fit["nobody"][g], together[part] * pace[part], spread[part], fit["deviation"][g], fit["doubt"][g], None if parent is None else of_parent[parent[part]][:, g].float())
-        silent[part[:, None], g] = none
+        not_made, none, other = levels.judge(rates[0], t, more, rise, held, kind, fit["post"][g], fit["under"][g], expected[part][:, g].float(), usual, together[part] * pace[part], spread[part], fit["deviation"][g], fit["doubt"][g])
+        unmade[part[:, None], g], silent[part[:, None], g] = not_made, none
         own[part[:, None], g] = torch.where(none > 0.999, torch.zeros_like(none), types.rate[part][:, g] * (1 - other) / (1 - none).clamp(min=1e-6))
-    return silent, own
+    return unmade, silent, own
 
 
 def _own_share(F: dict, row: Tensor, gene: Tensor, x: Tensor, with_second: bool) -> Tensor:
@@ -1691,8 +1879,11 @@ def _clean(F: dict, row: Tensor, gene: Tensor, x: Tensor) -> Tensor:
 
 
 # --------------------------------------------------------------------------- cell types: micro-states merged where their profiles agree
-def _merge_from_counts_matrix(Y_mg_f64: torch.Tensor, state_idx: torch.Tensor, M: int) -> tuple[torch.Tensor, int]:
-    """Cached O(M^2 * G) merge via exact unequal-depth harmonic JSD null + 0.025 nats floor."""
+def _merge_from_counts_matrix(Y_mg_f64: torch.Tensor, state_idx: torch.Tensor, M: int, variance: torch.Tensor | None = None) -> tuple[torch.Tensor, int]:
+    """Cached O(M^2 * G) merge via exact unequal-depth harmonic JSD null + 0.025 nats floor.
+
+    ``variance`` [M, G] of these counts, if droplets may differ by more than chance: the null then expects of two states that are alike as much as their own droplets make.
+    """
     device = state_idx.device
     g_tot = Y_mg_f64.sum(dim=0)
     act_g = torch.nonzero(g_tot >= 5.0, as_tuple=False).squeeze(-1)
@@ -1707,8 +1898,14 @@ def _merge_from_counts_matrix(Y_mg_f64: torch.Tensor, state_idx: torch.Tensor, M
     groups = [[m] for m in active]
     g_counts = [Y_sub[m].copy() for m in active]
     n_g = len(groups)
+    V = None if variance is None else variance[:, act_g].cpu().numpy().astype(np.float64)[active]
 
-    def excess_jsd(c1: np.ndarray, c2: np.ndarray) -> float:
+    def null(c: np.ndarray, v: np.ndarray, seen: np.ndarray | slice = slice(None)) -> float:
+        """What a state adds to eight times the JSD of two that are alike: its mean, and three standard deviations."""
+        each = np.maximum(np.divide(v[seen], c[seen], out=np.ones_like(c[seen]), where=c[seen] > 0), 1.0) / max(float(c.sum()), 1.0)
+        return float(each.sum() + 3.0 * math.sqrt(2.0 * float(each @ each)))
+
+    def excess_jsd(c1: np.ndarray, c2: np.ndarray, *v: np.ndarray) -> float:
         L1 = float(c1.sum())
         L2 = float(c2.sum())
         p1 = (c1 + 1e-6) / (L1 + 1e-6 * len(c1))
@@ -1719,7 +1916,7 @@ def _merge_from_counts_matrix(Y_mg_f64: torch.Tensor, state_idx: torch.Tensor, M
         # Exact finite-sample null for equal-weight JSD at unequal cluster depths L1, L2:
         #   E[JSD] = (df / 8) * (1/L1 + 1/L2),  SD[JSD] = (sqrt(2*df) / 8) * (1/L1 + 1/L2)
         harm = (1.0 / max(L1, 1.0) + 1.0 / max(L2, 1.0)) / 8.0
-        jsd_null = (df + 3.0 * math.sqrt(2.0 * df)) * harm
+        jsd_null = (null(c1, v[0], c1 + c2 >= 5.0) + null(c2, v[1], c1 + c2 >= 5.0)) / 8.0 if v else (df + 3.0 * math.sqrt(2.0 * df)) * harm
         return d if d < (jsd_null + 0.025) else float("inf")
 
     # Certified single-GEMM Hellinger lower bound JSD(p, q) >= log(2) * (1 - <sqrt(p), sqrt(q)>)
@@ -1742,7 +1939,8 @@ def _merge_from_counts_matrix(Y_mg_f64: torch.Tensor, state_idx: torch.Tensor, M
     exact_flag = np.zeros((n_g, n_g), dtype=bool)
     np.fill_diagonal(exact_flag, True)
     inv_L = 1.0 / np.maximum(L_arr, 1.0)
-    max_cut = max_coeff * (inv_L[:, None] + inv_L[None, :]) + 0.025
+    most = max_coeff * inv_L if V is None else np.array([null(c, v) / 8.0 for c, v in zip(C, V)])
+    max_cut = most[:, None] + most[None, :] + 0.025
     impossible = lb_mat >= max_cut
     ex_mat[impossible] = np.inf
     exact_flag[impossible] = True
@@ -1759,7 +1957,7 @@ def _merge_from_counts_matrix(Y_mg_f64: torch.Tensor, state_idx: torch.Tensor, M
                 break
             if exact_flag[i, j]:
                 break
-            v = excess_jsd(C[i], C[j])
+            v = excess_jsd(C[i], C[j]) if V is None else excess_jsd(C[i], C[j], V[i], V[j])
             ex_mat[i, j] = ex_mat[j, i] = v
             exact_flag[i, j] = exact_flag[j, i] = True
         if not math.isfinite(best_ex):
@@ -1772,12 +1970,15 @@ def _merge_from_counts_matrix(Y_mg_f64: torch.Tensor, state_idx: torch.Tensor, M
         P_arr[i] = (C[i] + 1e-6) / (L_arr[i] + 1e-6 * g_len)
         R_arr[i] = np.sqrt(P_arr[i])
         inv_L[i] = 1.0 / max(L_arr[i], 1.0)
+        if V is not None:
+            V[i] = V[i] + V[j]
+        most[i] = max_coeff * inv_L[i] if V is None else null(C[i], V[i]) / 8.0
         alive[j] = False
         n_alive -= 1
         ex_mat[j, :] = ex_mat[:, j] = np.inf
         exact_flag[j, :] = exact_flag[:, j] = True
         lb_row = math.log(2.0) * np.maximum(0.0, 1.0 - (R_arr @ R_arr[i])) - delta_env
-        cut_row = max_coeff * (inv_L[i] + inv_L) + 0.025
+        cut_row = most[i] + most + 0.025
         imp_row = (~alive) | (lb_row >= cut_row)
         imp_row[i] = True
         lb_row[imp_row] = np.inf
@@ -1823,6 +2024,40 @@ def _shard_sum(row: Tensor, values: Tensor, scale: Tensor, destination: Tensor,
     destination.add_(sums.view_as(destination).double() * unit)
 
 
+def _blocks_of(mat: RowBlockMatrix, phi_cell: Tensor) -> Iterator[tuple[Tensor, Tensor, Tensor]]:
+    """All counts, in molecules: (droplet, gene, molecules)."""
+    for r0, _, row, gene, x in mat.iter_blocks():
+        for i in range(0, row.numel(), CHUNK):
+            r = row[i:i + CHUNK].long() + r0
+            yield r, gene[i:i + CHUNK].long(), x[i:i + CHUNK].double() / phi_cell[r].double()
+
+
+def _scatter(blocks: Blocks, state: Tensor, M: int, G: int) -> tuple[Tensor, Tensor, Tensor]:
+    """Counts of every state [M, G], their variance as its droplets tell it, and the share of a state's RNA that its typical molecule finds in its droplet [M].
+
+    Every droplet is compared with what the others of its state lead one to expect, given its depth (jackknife); one that holds more than all others together, with their sum.
+    """
+    count, depth = torch.zeros(M * G, dtype=F64, device=state.device), torch.zeros(len(state), dtype=F64, device=state.device)
+    for row, gene, x in blocks():
+        count += _added(count.shape, state[row] * G + gene, x)
+        depth += _added(depth.shape, row, x)
+    held = _added((M,), state, depth)
+    part = depth / torch.maximum(held[state] - depth, depth).clamp(min=1e-12)  # of what the others show, a droplet is expected to show so much
+    near, far = torch.zeros((2, M * G), dtype=F64, device=state.device)
+    for row, gene, x in blocks():
+        more = x * (1 + part[row])
+        near += _added(near.shape, state[row] * G + gene, more * part[row])
+        far += _added(far.shape, state[row] * G + gene, more ** 2)
+    variance = _added((M,), state, part ** 2)[:, None] * count.view(M, G) ** 2 + (far - 2 * count * near).view(M, G)
+    return count.view(M, G), variance.clamp(min=0), _added((M,), state, depth ** 2) / held.clamp(min=1e-12) ** 2
+
+
+def _noise(blocks: Blocks, state: Tensor, M: int, theta: Tensor) -> Tensor:
+    """Size of the negative binomial with which own RNA differs from droplet to droplet [genes]: ``theta``, whose estimate ends at one, or less if the droplets of a state differ by more."""
+    count, variance, single = _scatter(blocks, state, M, len(theta))
+    return torch.minimum(theta, 1 / ((variance - count).sum(0) / (count ** 2 * single[:, None]).sum(0).clamp(min=1e-12)).clamp(min=1e-3))
+
+
 def merge_states_by_chi2_jsd(
     mat_or_row,
     col_or_phi,
@@ -1832,7 +2067,7 @@ def merge_states_by_chi2_jsd(
     M_or_G: int,
     G: int | None = None,
 ):
-    """Merge micro-states via cached O(M^2*G) exact unequal-depth harmonic JSD null + 0.025 nats floor.
+    """Merge micro-states via cached O(M^2*G) exact unequal-depth harmonic JSD null + 0.025 nats floor: a lineage of its own is what differs from others by more than its own droplets do.
 
     Supports both RowBlockMatrix (streamed, float64) and legacy COO tensor arguments.
     """
@@ -1854,7 +2089,7 @@ def merge_states_by_chi2_jsd(
             r_g = rl.long() + r0
             ve = (vl.double() / phi_cell[r_g].double()) * singlet_w[r_g].double()
             Y_mg += _added((M * G_use,), state_idx[r_g] * G_use + cl.long(), ve).view(M, G_use)
-        return _merge_from_counts_matrix(Y_mg, state_idx, M)
+        return _merge_from_counts_matrix(Y_mg, state_idx, M, _scatter(lambda: _blocks_of(mat, phi_cell), state_idx, M, G_use)[1])
 
     row, col, val_eff, state_idx, singlet_w = mat_or_row, col_or_phi, val_or_state, state_or_sw, sw_or_M
     M = int(M_or_G)
@@ -1875,7 +2110,89 @@ def merge_states_by_chi2_jsd(
 merge_states_by_bic_jsd = merge_states_by_chi2_jsd
 
 
+SHARED = 0.02, 0.1, 0.3, 0.6, 0.9          # grid of the share of RNA of all cells together in a droplet, when droplets are sorted
+
+
+def _sparse(start: Tensor, column: Tensor, value: Tensor, width: int) -> Tensor:
+    """A sparse matrix, row by row."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)                           # torch says once that such matrices are new to it
+        return torch.sparse_csr_tensor(start, column, value, (len(start) - 1, width))
+
+
+def sorted_droplets(mat: RowBlockMatrix, phi_cell: Tensor, state: Tensor) -> Tensor:
+    """Every droplet in the state that explains its counts best: RNA of that state, and of all cells together in a SHARED part.  States and droplets take turns until hardly any droplet moves.
+
+    States are made in an embedding in which shallow droplets lie near the middle, whatever they hold.  They would form states of
+    droplets of all types, which look like soup.
+    """
+    G, W = mat.n_vars, torch.tensor(SHARED, dtype=torch.float32, device=mat.device)
+    state = torch.unique(state, return_inverse=True)[1]
+    M, before = int(state.max()) + 1, 1.0
+    counts = torch.zeros((M, G), dtype=F64, device=mat.device)
+    for r0, _, row, gene, x in mat.iter_blocks():
+        row = row.long() + r0
+        counts += _added((M * G,), state[row] * G + gene.long(), x / phi_cell[row].double()).view(M, G)
+    while True:
+        total, common, now, best = counts.sum(1).clamp(min=1e-300), (counts.sum(0) / counts.sum()).clamp(min=1e-300), counts, []
+        logs = torch.log(torch.lerp((now / total[:, None] / common).float()[None], torch.ones((), device=W.device), W[:, None, None])).view(-1, G).T.contiguous()          # [G, shares * states], relative to all cells together
+        counts = torch.zeros_like(now)
+        empty_m = (now.sum(1) == 0)
+        one_w = torch.ones((), device=W.device)
+        for r0, r1, row_raw, gene_raw, x_raw in mat.iter_blocks():
+            n_blk = r1 - r0
+            own_blk = state[r0:r1]
+            cnt_r = torch.bincount(row_raw.long(), minlength=n_blk)
+            ptr_r = torch.nn.functional.pad(torch.cumsum(cnt_r, 0), (1, 0))
+            best_blk = torch.empty(n_blk, dtype=torch.long, device=mat.device)
+            rs = 0
+            while rs < n_blk:
+                p0 = int(ptr_r[rs].item())
+                re_ = int(torch.searchsorted(ptr_r, p0 + 8_000_000, right=True).item()) - 1
+                re_ = max(rs + 1, min(n_blk, re_))
+                p1 = int(ptr_r[re_].item())
+                n_s = re_ - rs
+                own_s = own_blk[rs:re_]
+                if p1 == p0:
+                    best_blk[rs:re_] = own_s
+                    rs = re_
+                    continue
+                rc = row_raw[p0:p1].long() - rs
+                gc = gene_raw[p0:p1].long()
+                yc = x_raw[p0:p1].double() / phi_cell[rc + (r0 + rs)].double()
+                st_s = ptr_r[rs:re_ + 1] - p0
+                fits = (_sparse(st_s, gc, yc.float(), G) @ logs).view(n_s, len(W), M).amax(1).masked_fill(empty_m, -math.inf)
+                denom_own = (total[own_s] - _added((n_s,), rc, yc)).clamp(min=1e-9)
+                rest_c = ((now[own_s[rc], gc] - yc) / (denom_own[rc] * common[gc])).clamp(min=0).float()
+                alone = _added((n_s, len(W)), rc, yc.float()[:, None] * torch.log(torch.lerp(rest_c[:, None], one_w, W))).float()
+                b_s = fits.scatter_(1, own_s[:, None], alone.amax(1, keepdim=True)).argmax(1)
+                best_blk[rs:re_] = b_s
+                counts += _added((M * G,), b_s[rc] * G + gc, yc).view(M, G)
+                del rc, gc, yc, st_s, fits, denom_own, rest_c, alone, b_s
+                rs = re_
+            best.append(best_blk)
+            del cnt_r, ptr_r
+        best = torch.cat(best)
+        moved, state = float((best != state).double().mean()), best
+        if moved < 0.01 or moved >= before:
+            del counts, now, logs, total, common
+            if mat.device.type == "cuda":
+                torch.cuda.empty_cache()
+            return torch.unique(state, return_inverse=True)[1]
+        before = moved
+
+
 # --------------------------------------------------------------------------- all samples
+def _copies(counts: Iterator[Tensor]) -> int:
+    """How many copies of every molecule were counted at least: the greatest common divisor of all counts; 1 if they are not whole."""
+    found = 0
+    for x in counts:
+        if bool((x == 1).any()) or bool((x != x.round()).any()):
+            return 1
+        found = int(np.gcd.reduce(torch.unique(x).long().cpu().numpy(), initial=found))
+    return max(found, 1)
+
+
 class _CleanCSR:
     """Emit the retained nonzeros directly, in shard and row order.
 
@@ -1927,11 +2244,11 @@ def remove_ambient_rna(
 ) -> dict:
     """Expected native counts of every droplet, sample by sample (each capture channel has its own soup).
 
-    ``empties``: [samples, 2, 3, genes] summaries of the empty droplets (``summarise_empties``), or None.
+    ``empties``: [samples, 2, genes] summaries of the empty droplets (``summarise_empties``), or None.
     """
     device, N, S, G = mat.device, mat.n_obs, len(sample_starts) - 1, mat.n_vars
     lineage, n_lineages = merge_states_by_chi2_jsd(mat, phi_cell, state_idx, torch.ones_like(singlet_w), M, G)
-    theta = theta_g.double().clamp(0.1, 1e3)
+    theta = _noise(lambda: _blocks_of(mat, phi_cell), state_idx, M, theta_g.double()).clamp(0.1, 1e3)
     removed_share, soup_molecules, endo_molecules = (torch.zeros(N, dtype=torch.float32, device=device) for _ in range(3))
     profile = torch.full((S, G), 1.0 / max(G, 1), dtype=torch.float32, device=device)          # where there is no soup, no gene is preferred
     chance = np.zeros(S)
@@ -1942,7 +2259,7 @@ def remove_ambient_rna(
         a, b = int(sample_starts[s]), int(sample_starts[s + 1])
         if b == a:
             continue
-        phi = phi_cell[a:b].double()
+        phi = phi_cell[a:b].double().clamp(min=_copies(x for *_, x in mat.iter_row_range(a, b)))
 
         def blocks() -> Iterator[tuple[Tensor, Tensor, Tensor]]:
             for r0, _, row, gene, x in mat.iter_row_range(a, b):
@@ -1957,7 +2274,10 @@ def remove_ambient_rna(
             _, state = torch.unique(state_idx[a:b], return_inverse=True)
             _, line = torch.unique(lineage[a:b], return_inverse=True)
             given = None if empties is None else torch.as_tensor(np.array(empties[s]), dtype=F64, device=device)
-            fit = _fit_sample(blocks, line, state, singlet_w[a:b].double().clamp(min=1e-4), depth.clamp(min=1.0), theta, given)
+            counted = _molecules(((row, gene, x * phi[row]) for row, gene, x in blocks()), line, int(line.max()) + 1, G)
+            if counted < 0:
+                warnings.warn(f"The values of a sample of {b - a} droplets differ less from droplet to droplet than counts of molecules can: ambient evidence is penalized accordingly.", UserWarning, stacklevel=3)
+            fit = _fit_sample(blocks, line, state, singlet_w[a:b].double().clamp(min=1e-4), depth.clamp(min=1.0), theta, given, counted)
             chance[s] = fit["chance"]
             if float(fit["level"].sum()) > 0:
                 profile[s] = (fit["level"] / fit["level"].sum()).float()
@@ -2000,10 +2320,10 @@ def remove_ambient_rna(
 
 
 def empties_from_profile(profile: np.ndarray | Tensor, samples: int) -> np.ndarray:
-    """A given soup profile [genes] or [samples, genes] in the form of ``summarise_empties``: a profile carries no counts and is taken at the precision of 100,000 molecules; the depth of the empty droplets is not known (0)."""
+    """A given soup profile [genes] or [samples, genes] in the form of ``summarise_empties`` [samples, 2, genes], at the precision of 100,000 molecules.  Squares of 0 say that nothing was counted."""
     p = np.atleast_2d(profile.detach().cpu().numpy() if isinstance(profile, Tensor) else np.asarray(profile)).astype(np.float64)
     p = np.broadcast_to(p / np.maximum(p.sum(1, keepdims=True), 1e-300) * 1e5, (samples, p.shape[1]))
-    return np.stack([np.stack([p, p, np.zeros_like(p)], 1)] * 2, 1)
+    return np.stack([p, 0 * p], 1)
 
 
 def decontaminate_ambient_spike_slab_streamed(

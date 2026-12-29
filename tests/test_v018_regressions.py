@@ -11,7 +11,6 @@ def test_cpu_bounded_fast_paths_present_and_bit_exact():
     assert hasattr(_ambient, "_count_table"), "Missing bounded CPU ragged count table helper"
     assert hasattr(_ambient, "_CleanCSR"), "Missing direct clean CSR builder"
     assert hasattr(_ambient, "_shard_sum"), "Missing shard-level exact dyadic accumulator"
-    assert hasattr(_ambient, "_peer_sum"), "Missing streaming CPU peer likelihood accumulator"
     assert hasattr(_flow, "_gain_bank"), "Missing unique-depth-row gain bank helper"
     assert hasattr(_spectral, "_cpu_residual_cache"), "Missing bounded CPU residual mark cache"
     assert "replay" in inspect.signature(_directmark._marked_blocks).parameters, "Missing bounded CPU rate-mark replay parameter"
